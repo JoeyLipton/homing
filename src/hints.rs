@@ -516,7 +516,16 @@ fn place_labels(
     bounds: Rect,
 ) {
     const GAP: i32 = 1;
-    let rects: Vec<Rect> = targets.iter().map(|t| t.rect).collect();
+    // What matters is the middle of each target, where its icon or text is;
+    // covering a button's padding or edge is fine.
+    let cores: Vec<Rect> = targets
+        .iter()
+        .map(|t| {
+            let r = t.rect;
+            let m = r.w.min(r.h) / 5;
+            Rect::new(r.x + m, r.y + m, r.w - 2 * m, r.h - 2 * m)
+        })
+        .collect();
     let bar = menu_bar_items(targets);
     let mut placed: Vec<Rect> = Vec::with_capacity(targets.len());
     for (i, t) in targets.iter_mut().enumerate() {
@@ -535,25 +544,42 @@ fn place_labels(
         let right = (r.right() + GAP, r.cy() - h / 2);
         let above_start = (r.x, r.y - h - GAP);
         let below_start = (r.x, r.bottom() + GAP);
+        // The menu and toolbar rows at the top of a window: labels go below,
+        // so they don't hide what's in the row (or poke into the title bar).
+        let near_top = r.y - area.y < 4 * h;
+        // Text found in a picture may be a radio button or check box right
+        // by a dialog's edge, so like those it may hang its label just
+        // outside the window's side.
+        let area = if t.role == 0 && short && !near_top {
+            Rect::new(bounds.x, area.y, bounds.w, area.h)
+        } else {
+            area
+        };
         let spots: Vec<(i32, i32)> = if toggle {
             vec![left]
         } else if bar[i] {
             // File, Edit, View…: below the name, tucked up into the space
             // under the text, so it sits in the seam between the menu bar and
             // whatever is below it (often a toolbar) and covers neither.
-            vec![(r.cx() - w / 2, r.bottom() - h / 3), below, above_mid]
+            let tucked = r.bottom() - h / 3;
+            vec![(r.cx() - w / 2, tucked), (r.right() - w, tucked), (r.x, tucked), below, above_mid]
+        } else if near_top && (iconish || short) {
+            // Under its middle, end or start: whichever is clear of the row
+            // below (a toolbar's icons, say).
+            vec![below, (r.right() - w, r.bottom() + GAP), below_start]
         } else if iconish {
             vec![below, above_mid, left, right]
         } else if short && t.role == 0 {
-            // Words found in a picture sit close together (a terminal): the
-            // label straddles the start of the word.
-            vec![(r.x - w / 2, r.cy() - h / 2), above_start]
+            // Found in a picture. In a dialog there's usually room on the
+            // left (a radio button's circle starts the blob); in a terminal
+            // words sit close together and the label straddles the start of
+            // the word instead. The cost below picks.
+            vec![left, (r.x - w / 2, r.cy() - h / 2), above_start]
         } else if short {
             vec![(r.x - w + 3, r.cy() - h / 2), above_start, below_start]
         } else {
             vec![(r.x - w / 3, r.y - h / 3)]
-        };
-        // How bad a spot is: pixels of other targets and labels it covers,
+        }; // How bad a spot is: pixels of other targets and labels it covers,
         // and a lot more if it leaves the area.
         // Spots that poke out sideways (a word at the window's left edge)
         // slide back in rather than being ruled out.
@@ -569,7 +595,7 @@ fn place_labels(
             }
             // Covering the target's own text counts too, so a word on the
             // bottom row gets its label above rather than across itself.
-            for o in &rects {
+            for o in &cores {
                 if let Some(hit) = c.intersect(o) {
                     cost += hit.area();
                 }
@@ -835,6 +861,43 @@ mod tests {
             );
             assert!((t.label_rect.cy() - t.rect.cy()).abs() <= 1, "level with it");
         }
+    }
+
+    #[test]
+    fn things_near_the_top_get_labels_below() {
+        // A menu bar and a toolbar found in a picture of a window (no roles):
+        // words at the very top, icons under them.
+        let window = Rect::new(100, 100, 600, 400);
+        let mut ts: Vec<Target> =
+            [(104, 106, 28, 14), (140, 106, 30, 14), (106, 132, 24, 24), (140, 132, 24, 24)]
+                .iter()
+                .map(|&(x, y, w, h)| with_role(Rect::new(x, y, w, h), 0))
+                .collect();
+        place(&mut ts, window, Rect::new(0, 0, 1400, 900));
+        for t in &ts {
+            assert!(t.label_rect.y >= t.rect.bottom(), "below: {:?} {:?}", t.rect, t.label_rect);
+            assert!(t.label_rect.intersect(&t.rect).is_none(), "covers it: {:?}", t.label_rect);
+        }
+    }
+
+    #[test]
+    fn picture_text_with_room_on_the_left_gets_its_label_there() {
+        // A radio button found in a picture: its circle and text as one blob,
+        // with empty dialog space to its left.
+        let window = Rect::new(100, 100, 600, 400);
+        let mut ts = [with_role(Rect::new(140, 300, 220, 16), 0)];
+        place(&mut ts, window, Rect::new(0, 0, 1400, 900));
+        assert!(ts[0].label_rect.right() <= ts[0].rect.x, "left of it: {:?}", ts[0].label_rect);
+    }
+
+    #[test]
+    fn picture_text_at_a_dialogs_edge_hangs_its_label_outside() {
+        // A radio button's circle 9 px inside a dialog: no room on the left
+        // inside it.
+        let window = Rect::new(440, 240, 520, 400);
+        let mut ts = [with_role(Rect::new(449, 368, 319, 23), 0)];
+        place(&mut ts, window, Rect::new(0, 0, 1400, 900));
+        assert!(ts[0].label_rect.right() <= ts[0].rect.x, "left of it: {:?}", ts[0].label_rect);
     }
 
     #[test]
