@@ -87,6 +87,15 @@ overlay_is() {
     [ -n "$w" ] && xwininfo -id "$w" | grep -q "Map State: $1"
 }
 i3c() { timeout 5 i3-msg -q "$@"; }
+# Focuses the window with this exact title. i3 may not have its title yet
+# right after it appears, so try for a few seconds.
+focus_title() {
+    local end=$((SECONDS + 5))
+    until timeout 5 i3-msg -q "[title=\"^$1\$\"] focus" 2>/dev/null; do
+        [ "$SECONDS" -lt "$end" ] || fail "couldn't focus \"$1\""
+        sleep 0.2
+    done
+}
 focused_workspace() { i3-msg -t get_workspaces | jq -r '.[] | select(.focused) | .name'; }
 
 # ---- session ------------------------------------------------------------
@@ -179,7 +188,7 @@ clicked() { cat "$WORK/dialog.code"; }
 pid=$(dialog)
 pids+=("$pid")
 wait_for "the dialog opens" 10 xdotool search --name '^Homing test$'
-i3c '[title="^Homing test$"] focus'
+focus_title "Homing test"
 sleep 0.5
 
 "$HOMING" click
@@ -196,7 +205,7 @@ wait_for "the overlay is gone afterwards" 5 overlay_is IsUnMapped
 pid=$(dialog)
 pids+=("$pid")
 wait_for "a second dialog opens" 10 xdotool search --name '^Homing test$'
-i3c '[title="^Homing test$"] focus'
+focus_title "Homing test"
 sleep 0.5
 "$HOMING" click
 wait_for "click mode again" 10 has_label_for Apple
@@ -221,7 +230,7 @@ sleep 0.5
 pid=$(dialog)
 pids+=("$pid")
 wait_for "a third dialog opens" 10 xdotool search --name '^Homing test$'
-i3c '[title="^Homing test$"] focus'
+focus_title "Homing test"
 sleep 0.5
 "$HOMING" click
 wait_for "click mode after the config edit" 10 has_label_for Apple
@@ -237,7 +246,7 @@ xterm -fa "DejaVu Sans Mono" -fs 10 -title "Homing terminal" \
     -e bash -c 'seq 1 400; echo the quick brown fox jumps; exec sleep 600' &
 pids+=($!)
 wait_for "a terminal opens" 10 xdotool search --name '^Homing terminal$'
-i3c '[title="^Homing terminal$"] focus'
+focus_title "Homing terminal"
 sleep 0.8
 # The terminal may not have drawn its text yet on a slow machine, so try
 # again (after Escape) until there's something to find.
