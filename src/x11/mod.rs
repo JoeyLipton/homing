@@ -423,6 +423,33 @@ impl Xc {
             .unwrap_or((0, 0))
     }
 
+    /// Asks XKB to report a held key as presses followed by one release,
+    /// rather than a release/press pair for every repeat.
+    pub fn detectable_autorepeat(&self) {
+        use x11rb::protocol::xkb::{self, ConnectionExt as _};
+        let ok = self
+            .conn
+            .xkb_use_extension(1, 0)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .is_some_and(|r| r.supported);
+        if !ok {
+            return;
+        }
+        let flag = xkb::PerClientFlag::DETECTABLE_AUTO_REPEAT;
+        let _ = self
+            .conn
+            .xkb_per_client_flags(
+                xkb::ID::USE_CORE_KBD.into(),
+                flag,
+                flag,
+                0u32.into(),
+                0u32.into(),
+                0u32.into(),
+            )
+            .map(|c| c.reply());
+    }
+
     pub fn watch_selection(&self, selection: Atom) -> Res<()> {
         use x11rb::protocol::xfixes::SelectionEventMask as M;
         self.conn.xfixes_select_selection_input(

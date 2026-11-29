@@ -14,6 +14,7 @@ mod ipc;
 mod labels;
 mod notify;
 mod scene;
+mod scroll;
 mod setup;
 mod ui;
 mod watch;

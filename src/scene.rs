@@ -81,6 +81,8 @@ pub enum Kind {
     Label { text: String, typed: usize, style: LabelStyle, selected: bool },
     /// A rounded outline, optionally filled.
     Ring { color: Col, width: f32, radius: f32, fill: Option<Col> },
+    /// A round number badge (scroll areas).
+    Badge { text: String, size: f32, active: bool },
     /// The bar at the bottom that says what you can type.
     Hint { parts: Vec<HintPart>, size: f32 },
 }
@@ -115,6 +117,7 @@ pub fn margin(kind: &Kind) -> i32 {
         Kind::Label { .. } => 3,
         Kind::Hint { .. } => 10,
         Kind::Ring { width, .. } => *width as i32 + 1,
+        Kind::Badge { .. } => 2,
     }
 }
 
@@ -135,6 +138,13 @@ pub fn draw(p: &mut Painter, s: &Sprite, origin: (i32, i32)) {
                 p.rrect(r, *radius, *f);
             }
             p.rrect_stroke(r, *radius, *width, *color);
+        }
+        Kind::Badge { text, size, active } => {
+            let rad = r.h * 0.5;
+            p.rrect(R::new(r.x, r.y + 1.0, r.w, r.h), rad, Col(0, 0, 0, 70));
+            p.rrect(r, rad, if *active { ACCENT } else { Col(30, 30, 34, 235) });
+            p.rrect_stroke(r, rad, 1.0, Col(255, 255, 255, if *active { 90 } else { 50 }));
+            p.text_center(r, text, FontKind::Bold, *size, Col(255, 255, 255, 255));
         }
         Kind::Hint { parts, size } => draw_hint(p, r, parts, *size),
     }

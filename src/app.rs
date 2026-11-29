@@ -19,6 +19,7 @@ use crate::ipc;
 use crate::labels;
 use crate::notify;
 use crate::scene::LabelStyle;
+use crate::scroll::{ScrollMode, Step};
 use crate::ui::Fonts;
 use crate::watch::FileWatch;
 use crate::x11::input::{self, ClickKind};
@@ -43,7 +44,17 @@ struct Focus {
 
 enum Mode {
     Idle,
-    Click { hints: Hints, focus: Focus, chain: bool },
+    Click {
+        hints: Hints,
+        focus: Focus,
+        chain: bool,
+    },
+    Scroll {
+        scroll: ScrollMode,
+        focus: Focus,
+        /// Where the pointer was before we parked it in the scroll area.
+        pointer: (i16, i16),
+    },
 }
 
 impl Mode {
@@ -51,6 +62,14 @@ impl Mode {
         match self {
             Mode::Idle => "idle",
             Mode::Click { .. } => "click",
+            Mode::Scroll { .. } => "scroll",
+        }
+    }
+
+    fn focus(&self) -> Option<&Focus> {
+        match self {
+            Mode::Idle => None,
+            Mode::Click { focus, .. } | Mode::Scroll { focus, .. } => Some(focus),
         }
     }
 }
@@ -104,6 +123,9 @@ impl App {
                 | randr::NotifyMask::OUTPUT_CHANGE,
         )?;
         xc.watch_selection(xc.cm_selection)?;
+        // Held keys then send one release at the end instead of a
+        // release/press pair per repeat, so scroll mode knows when you let go.
+        xc.detectable_autorepeat();
         let keymap = KeyMap::load(&xc)?;
         let watch = FileWatch::new(&Config::path())
             .map_err(|e| eprintln!("homing: not watching the config file for edits: {e}"))
@@ -187,19 +209,34 @@ impl App {
     }
 
     fn timeout_ms(&self) -> i32 {
-        match self.chain_at {
+        let mut next = self.chain_at;
+        if let Mode::Scroll { scroll, .. } = &self.mode {
+            for t in [scroll.next_tick(), scroll.auto_exit_at()].into_iter().flatten() {
+                next = Some(next.map_or(t, |n| n.min(t)));
+            }
+        }
+        match next {
             Some(t) => t.saturating_duration_since(Instant::now()).as_millis().min(60_000) as i32,
             None => 60_000,
         }
     }
 
     fn tick(&mut self) {
+        let now = Instant::now();
         if let Some(t) = self.chain_at
-            && Instant::now() >= t
+            && now >= t
         {
             self.chain_at = None;
             if matches!(self.mode, Mode::Idle) {
                 self.start_click(None, false, true);
+            }
+        }
+        if let Mode::Scroll { scroll, .. } = &mut self.mode {
+            if let Some((dx, dy)) = scroll.tick(now) {
+                let _ = input::wheel(&self.xc, dx, dy);
+            }
+            if scroll.auto_exit_at().is_some_and(|t| now >= t) {
+                self.leave_mode();
             }
         }
     }
@@ -272,14 +309,19 @@ impl App {
     fn handle_event(&mut self, ev: Event) -> Res<()> {
         match ev {
             Event::KeyPress(e) => self.on_key(e),
+            Event::KeyRelease(e) => {
+                if let Mode::Scroll { scroll, .. } = &mut self.mode {
+                    scroll.key_release(e.detail);
+                }
+            }
             Event::Expose(e) if self.overlay.owns(e.window) => {
                 self.overlay.expose(&self.xc, e.window)?
             }
             Event::PropertyNotify(e)
                 if e.window == self.xc.root && e.atom == self.xc.atoms._NET_ACTIVE_WINDOW =>
             {
-                // Focus moved while labels were up: they'd be for the wrong window.
-                if let Mode::Click { focus, .. } = &self.mode
+                // Focus moved while a mode was up: it'd be for the wrong window.
+                if let Some(focus) = self.mode.focus()
                     && self.xc.active_window() != focus.win
                 {
                     self.leave_mode();
@@ -320,17 +362,32 @@ impl App {
             self.leave_mode();
             return;
         }
-        let Mode::Click { hints, .. } = &mut self.mode else { return };
-        match hints.key(key) {
-            Outcome::Nothing => {}
-            Outcome::Redraw => self.redraw(),
-            Outcome::Bump => {}
-            Outcome::Cancel => {
-                self.chain_at = None;
-                self.leave_mode();
-            }
-            Outcome::Click(i, kind) => self.click_target(i, kind),
-            Outcome::Grid => {}
+        match &mut self.mode {
+            Mode::Idle => {}
+            Mode::Click { hints, .. } => match hints.key(key) {
+                Outcome::Nothing => {}
+                Outcome::Redraw => self.redraw(),
+                Outcome::Bump => {}
+                Outcome::Cancel => {
+                    self.chain_at = None;
+                    self.leave_mode();
+                }
+                Outcome::Click(i, kind) => self.click_target(i, kind),
+                Outcome::Grid => {}
+            },
+            Mode::Scroll { scroll, .. } => match scroll.key_press(key) {
+                Step::Nothing => {}
+                Step::Redraw => self.redraw(),
+                Step::Wheel { dx, dy } => {
+                    let _ = input::wheel(&self.xc, dx, dy);
+                }
+                Step::Moved => {
+                    let (x, y) = scroll.park_point();
+                    let _ = input::warp(&self.xc, x, y);
+                    self.redraw();
+                }
+                Step::Exit => self.leave_mode(),
+            },
         }
     }
 
@@ -338,6 +395,7 @@ impl App {
         match self.mode {
             Mode::Idle => None,
             Mode::Click { .. } => Some(Action::Click),
+            Mode::Scroll { .. } => Some(Action::Scroll),
         }
     }
 
@@ -348,7 +406,8 @@ impl App {
         match a {
             Action::Click => self.start_click(None, false, false),
             Action::Search => self.start_click(None, true, false),
-            Action::Scroll | Action::Windows | Action::Grid => {}
+            Action::Scroll => self.start_scroll(),
+            Action::Windows | Action::Grid => {}
         }
     }
 
@@ -393,12 +452,16 @@ impl App {
     }
 
     fn leave_mode(&mut self) {
-        if matches!(self.mode, Mode::Idle) {
+        let old = std::mem::replace(&mut self.mode, Mode::Idle);
+        if matches!(old, Mode::Idle) {
             return;
         }
-        self.mode = Mode::Idle;
         self.overlay.hide(&self.xc);
         let _ = self.xc.conn.ungrab_keyboard(x11rb::CURRENT_TIME);
+        if let Mode::Scroll { pointer, .. } = old {
+            let _ = input::warp(&self.xc, pointer.0 as i32, pointer.1 as i32);
+            input::show_cursor(&self.xc);
+        }
         let _ = self.xc.conn.flush();
     }
 
@@ -422,49 +485,93 @@ impl App {
         self.a11y.as_mut()
     }
 
-    /// Clickable things in the focused window, from the app itself.
-    fn a11y_targets(&mut self, focus: &Focus) -> Vec<Target> {
-        let Some(win) = focus.win else { return Vec::new() };
+    /// What the focused window's app reports: clickable and scrollable
+    /// things.
+    fn a11y_found(&mut self, focus: &Focus) -> Option<a11y::Found> {
+        let win = focus.win?;
         let info =
             a11y::WindowInfo { pid: self.xc.pid(win), title: self.xc.title(win), rect: focus.rect };
         for attempt in 0..2 {
-            let Some(a) = self.a11y() else { return Vec::new() };
+            let a = self.a11y()?;
             let result = a.find_frame(&info).and_then(|f| match f {
                 Some(f) => a.collect(&f, &info).map(Some),
                 None => Ok(None),
             });
             match result {
-                Ok(Some(found)) => {
-                    if std::env::var_os("HOMING_DEBUG").is_some() {
+                Ok(found) => {
+                    if let Some(f) = &found
+                        && std::env::var_os("HOMING_DEBUG").is_some()
+                    {
                         eprintln!(
-                            "homing: {} elements via {} in {:?}",
-                            found.elements.len(),
-                            found.method.name(),
-                            found.took
+                            "homing: {} clickable, {} scrollable via {} in {:?}",
+                            f.elements.len(),
+                            f.scrollables.len(),
+                            f.method.name(),
+                            f.took
                         );
                     }
-                    return found
-                        .elements
-                        .into_iter()
-                        .map(|e| Target {
-                            rect: e.rect,
-                            name: e.name,
-                            role: e.role,
-                            label: String::new(),
-                            label_rect: Rect::default(),
-                        })
-                        .collect();
+                    return found;
                 }
-                Ok(None) => return Vec::new(),
                 // The bus went away (at-spi restarted): reconnect once.
                 Err(crate::dbus::Error::Io(_)) if attempt == 0 => self.a11y = None,
                 Err(e) => {
                     eprintln!("homing: couldn't read the window's buttons: {e}");
-                    return Vec::new();
+                    return None;
                 }
             }
         }
-        Vec::new()
+        None
+    }
+
+    /// Clickable things in the focused window, from the app itself.
+    fn a11y_targets(&mut self, focus: &Focus) -> Vec<Target> {
+        let Some(found) = self.a11y_found(focus) else { return Vec::new() };
+        found
+            .elements
+            .into_iter()
+            .map(|e| Target {
+                rect: e.rect,
+                name: e.name,
+                role: e.role,
+                label: String::new(),
+                label_rect: Rect::default(),
+            })
+            .collect()
+    }
+
+    fn start_scroll(&mut self) {
+        self.leave_mode();
+        let focus = self.focus();
+        if !focus.class.is_empty() && self.cfg.ignores(&focus.class) {
+            return;
+        }
+        if !self.grab_keyboard() {
+            notify::send(
+                "Homing couldn't take the keyboard",
+                "Another program is holding it. Try again in a moment.",
+                false,
+            );
+            return;
+        }
+        let areas: Vec<Rect> = self
+            .a11y_found(&focus)
+            .map(|f| f.scrollables.into_iter().map(|e| e.rect).collect())
+            .unwrap_or_default();
+        let pointer = self.xc.pointer();
+        let hint = (self.cfg.labels.size * self.scale * 0.95).round();
+        let scroll = ScrollMode::new(
+            areas,
+            focus.rect,
+            (pointer.0 as i32, pointer.1 as i32),
+            self.cfg.scroll.clone(),
+            self.scale,
+            hint,
+        );
+        let (x, y) = scroll.park_point();
+        let _ = input::warp(&self.xc, x, y);
+        input::hide_cursor(&self.xc);
+        self.mode = Mode::Scroll { scroll, focus, pointer };
+        self.redraw();
     }
 
     fn start_click(&mut self, forced: Option<ClickKind>, search: bool, chain: bool) {
@@ -513,6 +620,7 @@ impl App {
         let sprites = match &self.mode {
             Mode::Idle => return,
             Mode::Click { hints, .. } => hints.sprites(&mut self.fonts),
+            Mode::Scroll { scroll, .. } => scroll.sprites(&mut self.fonts),
         };
         if let Err(e) = self.overlay.present(&self.xc, &mut self.fonts, &sprites) {
             eprintln!("homing: couldn't draw the labels: {e}");
@@ -578,7 +686,11 @@ impl App {
                 self.action(Action::Search);
                 String::new()
             }
-            Cmd::Scroll | Cmd::Windows | Cmd::Grid | Cmd::Settings(_) => String::new(),
+            Cmd::Scroll => {
+                self.action(Action::Scroll);
+                String::new()
+            }
+            Cmd::Windows | Cmd::Grid | Cmd::Settings(_) => String::new(),
             Cmd::Pause => {
                 self.paused = true;
                 self.leave_mode();
