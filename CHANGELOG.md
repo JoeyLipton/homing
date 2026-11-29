@@ -5,7 +5,10 @@
 The first release.
 
 - **Click mode** (`Super+C`): a label on every button, link and field in
-  the focused window; type it to click. Shift, Ctrl and Alt make it a
+  every window on screen, on every monitor; type it to click. With more
+  than one monitor, each one's labels use keys of their own, split
+  between your hands, and a monitor keeps its keys wherever it's plugged
+  in. Shift, Ctrl and Alt make it a
   right, middle or double click. `/` searches the text of buttons instead.
   Labels can keep clicking after each click (chains), stay the same for
   the same buttons (stable labels), and come in four styles.
@@ -17,6 +20,8 @@ The first release.
 - **Window overview** (`Super+O`): every window on every workspace as a
   card with a recent picture; type a label to go there, Shift to bring it
   here.
+- Drop-downs you can also type into get two labels: one for the text box
+  and one for the arrow that opens the list.
 - Labels on i3bar's tray icons.
 - Shortcuts can be a modifier tapped on its own (Right Ctrl, say), and
   Caps Lock can become a Hyper key.

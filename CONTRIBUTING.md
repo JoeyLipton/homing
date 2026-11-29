@@ -25,6 +25,14 @@ directory, so it never touches your desktop.
 a window and how long it took, which helps with "it doesn't label X"
 reports.
 
+Xvfb has only one monitor. To try more, give i3 `fake-outputs` in its
+config and Homing the same monitors in `HOMING_FAKE_MONITORS`, as
+`NAME=WxH+X+Y` separated by commas:
+
+```sh
+HOMING_FAKE_MONITORS="LEFT=700x700+0+0,RIGHT=700x700+700+0" homing daemon
+```
+
 ## How it fits together
 
 - `src/dbus/`: a small D-Bus client that pipelines calls with deadlines.

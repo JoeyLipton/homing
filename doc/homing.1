@@ -6,8 +6,8 @@ homing \- click, scroll and switch windows from the keyboard
 .RI [ command ]
 .SH DESCRIPTION
 .B homing
-puts a short label on every button, link and text field in the focused
-window. Type a label and Homing clicks it. It also scrolls from the
+puts a short label on every button, link and text field on screen, in
+every window on every monitor. Type a label and Homing clicks it. It also scrolls from the
 keyboard, and shows every window on every workspace so you can jump to
 one.
 .PP
@@ -28,7 +28,10 @@ exec \-\-no\-startup\-id homing
 .SH COMMANDS
 .TP
 .BR click " [" right | middle | double ]
-Show labels on the focused window and click the one you type.
+Show labels on every window on screen and click the one you type. With
+more than one monitor, each monitor's labels use keys of their own; see
+.B [screens]
+under FILES.
 .TP
 .B search
 Show labels and start searching their text right away.
@@ -140,7 +143,11 @@ and the like are free.
 .TP
 .I ~/.config/homing/homing.toml
 Settings. The settings window saves here, and edits apply as soon as the
-file is saved.
+file is saved. Its
+.B [screens]
+table holds the keys each monitor's labels use, by monitor name. Homing
+fills it in the first time it sees more than one monitor, splitting the
+keys between your hands; change it to taste.
 .TP
 .I ~/.local/state/homing/stats.json
 Daily usage totals.

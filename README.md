@@ -6,9 +6,10 @@
 
 Click anything on your screen without touching the mouse.
 
-Press a key and every button, link and text field in the window you're
-using gets a short label. Type the label and Homing clicks it. It also
-scrolls from the keyboard and jumps between windows on every workspace.
+Press a key and every button, link and text field on your screen gets a
+short label, in every window on every monitor. Type the label and Homing
+clicks it. It also scrolls from the keyboard and jumps between windows on
+every workspace.
 
 It's for Linux desktops running X11, built for i3, and inspired by
 [Homerow](https://www.homerow.app/), which is Mac-only. Homing asks apps
@@ -23,9 +24,15 @@ are real, recorded with <code>scripts/screenshots.sh</code>.</sub>
 
 ## What it does
 
-- **Click mode** (`Super+C`). Labels on everything you can click. Type one
-  to click it. Hold Shift for a right click, Ctrl for a middle click (new
-  tab, in a browser), Alt for a double click.
+- **Click mode** (`Super+C`). Labels on everything you can click, in every
+  window you can see, so you can click into a window without focusing it
+  first. Type one to click it. Hold Shift for a right click, Ctrl for a
+  middle click (new tab, in a browser), Alt for a double click.
+- **Each screen has its own keys.** With more than one monitor, the left
+  one's labels use the keys under your left hand and the right one's the
+  keys under your right hand (or a third each, with three), so the first
+  key tells you where a label is. A monitor keeps its keys wherever you
+  plug it in.
 - **Search.** Press `/` and type part of a button's text, then Return.
 - **Scroll mode** (`Super+Shift+S`). `j` and `k` scroll, `d` and `u` move
   half a page, `gg` and `G` go to the top and bottom. Hold a key to keep
@@ -222,6 +229,10 @@ show_numbers = true
 [windows]
 all_workspaces = true
 thumbnails = true
+
+[screens]                   # keys for each monitor, filled in by Homing
+"Built-in screen" = "jklhuiopnmy"
+"LG HDR 4K" = "asdfgqwerzxcvtb"
 ```
 
 If you'd rather bind keys in i3 than have Homing grab them, set
@@ -266,6 +277,12 @@ tree and send just the visible, clickable parts (Firefox, Chromium and
 GTK 3 apps can). GTK 4 and Qt apps send their whole tree in one go
 instead, and as a last resort Homing walks the tree a level at a time.
 Then it fetches every button's position in one more batch.
+
+With i3, click mode asks i3 which windows are on screen (the front tab
+of a tabbed container, every window of a split, floating windows on top)
+and asks each of them, leaving out buttons hidden under a window higher
+up. Monitors are told apart by the name they report about themselves
+(their EDID), so a monitor's keys follow it from port to port.
 
 Labels are drawn on a see-through, click-through window over each
 monitor. Clicks are sent the same way a real mouse sends them, after any
