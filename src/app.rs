@@ -901,10 +901,10 @@ impl App {
         out
     }
 
-    /// Which screen each target is on, the keys each screen's labels use,
-    /// and each screen's name. New screens get their keys here, and
-    /// they're saved.
-    fn screen_keys(&mut self, targets: &[Target]) -> (Vec<usize>, Vec<Vec<char>>, Vec<String>) {
+    /// The keys each connected monitor's labels start with, in the order
+    /// of `self.monitors`. Monitors without keys yet get some, and the
+    /// config is updated (not saved).
+    fn refresh_screen_keys(&mut self) -> Vec<Vec<char>> {
         let alphabet: Vec<char> = self.cfg.labels.characters.chars().collect();
         let names: Vec<String> = self.monitors.iter().map(|m| m.id.clone()).collect();
         let keymap = &self.keymap;
@@ -917,6 +917,20 @@ impl App {
         let (keys, remember) = screens::keys_for(&names, &alphabet, &column, &self.cfg.screens);
         if let Some(r) = remember {
             self.cfg.screens = r;
+        }
+        keys
+    }
+
+    /// Which screen each target is on, the keys each screen's labels start
+    /// with, each screen's name, and how many keys labels have at least
+    /// (two with more than one screen, so they're always two).
+    fn screen_keys(
+        &mut self,
+        targets: &[Target],
+    ) -> (Vec<usize>, Vec<Vec<char>>, Vec<String>, usize) {
+        let before = self.cfg.screens.clone();
+        let keys = self.refresh_screen_keys();
+        if self.cfg.screens != before {
             self.config_changed();
         }
         let screen = targets
@@ -926,10 +940,13 @@ impl App {
                 x11::monitor_index(&self.monitors, x, y).unwrap_or(0)
             })
             .collect();
-        if keys.is_empty() {
-            return (screen, vec![alphabet], vec![String::new()]);
+        if keys.len() < 2 {
+            let alphabet = self.cfg.labels.characters.chars().collect();
+            let name = self.monitors.first().map(|m| m.id.clone()).unwrap_or_default();
+            return (screen, vec![alphabet], vec![name], 1);
         }
-        (screen, keys, names)
+        let names = self.monitors.iter().map(|m| m.id.clone()).collect();
+        (screen, keys, names, 2)
     }
 
     /// The focused app could share its buttons but doesn't: it was opened
@@ -1053,9 +1070,11 @@ impl App {
             self.start_grid(Some(focus), forced);
             return;
         }
-        let (screen, keys, names) = self.screen_keys(&targets);
+        let (screen, first, names, min_len) = self.screen_keys(&targets);
+        let rest: Vec<char> = self.cfg.labels.characters.chars().collect();
         let stable = self.cfg.labels.stable.then_some((&mut self.store, names.as_slice()));
-        let labels = hints::label_targets(&mut targets, &screen, &keys, focus.rect, stable);
+        let labels =
+            hints::label_targets(&mut targets, &screen, &first, &rest, min_len, focus.rect, stable);
         let setup = Setup {
             alphabet: self.cfg.labels.characters.chars().collect(),
             style: self.label_style(),
@@ -1614,6 +1633,7 @@ impl App {
                 top: s.top_apps(30),
             },
             remembered_labels: self.store.count(),
+            screens: self.monitors.iter().map(|m| m.id.clone()).collect(),
             sound_player: self.sound.available(),
             config_path: Config::path().display().to_string(),
             ..self.view_status.clone()
@@ -1703,6 +1723,8 @@ impl App {
 
     /// The settings window changed something: save it and apply it.
     fn config_changed(&mut self) {
+        // Screens whose keys were cleared (reordered, say) get new ones.
+        self.refresh_screen_keys();
         if self.cfg.caps_lock_hyper != hyper::active() {
             self.apply_hyper();
             self.regrab();

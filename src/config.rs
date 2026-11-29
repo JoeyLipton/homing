@@ -287,9 +287,36 @@ pub struct Config {
     pub windows: Windows,
     /// WM_CLASS names of apps Homing stays out of.
     pub ignored_apps: Vec<String>,
-    /// With more than one screen, the label keys each screen uses, by
-    /// monitor name. Filled in the first time Homing sees a screen.
-    pub screens: BTreeMap<String, String>,
+    /// Monitors, most important first. With more than one connected, each
+    /// one's labels start with keys of its own. Filled in the first time
+    /// Homing sees more than one.
+    #[serde(deserialize_with = "screen_list")]
+    pub screens: Vec<Screen>,
+}
+
+/// A monitor, and the keys its labels start with.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(default)]
+pub struct Screen {
+    /// The name the monitor gives itself ("LG HDR 4K"), or
+    /// "Built-in screen".
+    pub name: String,
+    /// Labels on this monitor start with one of these. Empty: Homing picks.
+    pub keys: String,
+}
+
+/// The list of screens, or the name = "keys" table that came before it.
+fn screen_list<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Screen>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Either {
+        List(Vec<Screen>),
+        Table(BTreeMap<String, String>),
+    }
+    Ok(match Either::deserialize(d)? {
+        Either::List(v) => v,
+        Either::Table(t) => t.into_iter().map(|(name, keys)| Screen { name, keys }).collect(),
+    })
 }
 
 impl Default for Config {
@@ -306,7 +333,7 @@ impl Default for Config {
             scroll: Scroll::default(),
             windows: Windows::default(),
             ignored_apps: Vec::new(),
-            screens: BTreeMap::new(),
+            screens: Vec::new(),
         }
     }
 }
@@ -352,10 +379,11 @@ impl Config {
         }
         self.ignored_apps.retain(|a| !a.trim().is_empty());
         self.ignored_apps.dedup();
-        for keys in self.screens.values_mut() {
-            *keys = clean_label_chars(keys).unwrap_or_default();
+        let mut seen = std::collections::HashSet::new();
+        self.screens.retain(|s| !s.name.trim().is_empty() && seen.insert(s.name.clone()));
+        for s in &mut self.screens {
+            s.keys = clean_label_chars(&s.keys).unwrap_or_default();
         }
-        self.screens.retain(|name, keys| !name.trim().is_empty() && !keys.is_empty());
     }
 
     pub fn load() -> Config {
@@ -420,6 +448,18 @@ mod tests {
         c.ignored_apps.push("Steam".into());
         let text = toml::to_string_pretty(&c).unwrap();
         assert_eq!(Config::parse(&text).unwrap(), c);
+    }
+
+    #[test]
+    fn screens_keep_their_order() {
+        let text = "[[screens]]\nname = \"LG HDR 4K\"\nkeys = \"asdf\"\n\n[[screens]]\nname = \"Built-in screen\"\nkeys = \"\"\n";
+        let c = Config::parse(text).unwrap();
+        let names: Vec<&str> = c.screens.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["LG HDR 4K", "Built-in screen"]);
+        assert_eq!(Config::parse(&toml::to_string_pretty(&c).unwrap()).unwrap(), c);
+        // The older table still loads.
+        let c = Config::parse("[screens]\nLEFT = \"asdf\"\n").unwrap();
+        assert_eq!(c.screens, [Screen { name: "LEFT".into(), keys: "asdf".into() }]);
     }
 
     #[test]

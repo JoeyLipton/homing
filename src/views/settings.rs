@@ -1,7 +1,7 @@
 //! The settings window: a sidebar of pages, each page a column of cards.
 
 use super::{Ctx, UiCmd, app_mark, wordmark};
-use crate::config::{Action, ImageDetection, PointerAfter, Theme, clean_label_chars};
+use crate::config::{Action, ImageDetection, PointerAfter, Screen, Theme, clean_label_chars};
 use crate::scene::{self, LabelStyle};
 use crate::setup::WinState;
 use crate::ui::icons::{self, Icon};
@@ -82,7 +82,10 @@ pub struct Settings {
     /// Each screen's keys as they're being edited, and what the config
     /// held when they were filled in.
     screen_keys: Vec<TextBuf>,
-    screen_seen: Vec<(String, String)>,
+    screen_seen: Vec<Screen>,
+    /// The screen row being dragged, and how far below the row's top it
+    /// was picked up.
+    drag: Option<(usize, f32)>,
     pub recording: Option<Action>,
     confirm: Option<&'static str>,
 }
@@ -98,6 +101,7 @@ impl Settings {
             scroll_keys: Default::default(),
             screen_keys: Vec::new(),
             screen_seen: Vec::new(),
+            drag: None,
             recording: None,
             confirm: None,
         }
@@ -545,33 +549,35 @@ impl Settings {
         card.bottom() + 10.0
     }
 
-    /// The keys each screen's labels use, when there's more than one.
+    /// Monitors in order of importance, and the keys each one's labels
+    /// start with. Rows are dragged to reorder them.
     fn screen_keys_card(&mut self, ui: &mut Ui, ctx: &mut Ctx, y: f32) -> f32 {
-        let screens: Vec<(String, String)> =
-            ctx.cfg.screens.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        const ROW_H: f32 = 44.0;
+        let screens = ctx.cfg.screens.clone();
         let editing = (0..self.screen_keys.len()).any(|i| ui.focused(idn("c.screen", i)));
-        if screens != self.screen_seen && !editing {
+        if screens != self.screen_seen && !editing && self.drag.is_none() {
             self.screen_keys = screens
                 .iter()
-                .map(|(_, keys)| {
+                .map(|s| {
                     let mut b = TextBuf::default();
-                    b.set(keys);
+                    b.set(&s.keys);
                     b
                 })
                 .collect();
             self.screen_seen = screens.clone();
         }
         let rows = self.screen_keys.len().min(screens.len());
-        let extra = if rows == 0 { 22.0 } else { rows as f32 * 40.0 + 40.0 };
+        let extra = if rows == 0 { 22.0 } else { rows as f32 * ROW_H + 44.0 };
         let (card, cy) = Self::row(
             ui,
             y,
-            "Keys for each screen",
-            "With more than one screen, each screen's labels use keys of their own, so the first key tells you which screen a label is on. A screen keeps its keys wherever it's plugged in.",
+            "Screens",
+            "Drag your main screen to the top. With more than one screen, each one's labels start with keys of its own, so the first key tells you where a label is, and every label is two keys. The main screen gets the most keys, and the easiest ones.",
             extra,
             0.0,
         );
         if rows == 0 {
+            self.drag = None;
             ui.p.text(
                 X0 + 16.0,
                 cy + 2.0,
@@ -582,25 +588,113 @@ impl Settings {
             );
             return card.bottom() + 10.0;
         }
-        let mut edits: Vec<(String, String)> = Vec::new();
-        for (i, (name, _)) in screens.iter().enumerate().take(rows) {
-            let ry = cy + 4.0 + i as f32 * 40.0;
-            ui.p.text_vc(X0 + 16.0, ry + 16.0, name, FontKind::Medium, 12.5, TEXT);
-            let fr = R::new(X0 + 220.0, ry, CW - 236.0, 32.0);
+        let top = cy + 4.0;
+        let slot = |i: usize| top + i as f32 * ROW_H;
+        let mouse_y = ui.mouse().map(|m| m.1);
+        // Where the dragged row would land, if one is being dragged.
+        let drag = self.drag.filter(|(from, _)| *from < rows);
+        let target = drag.and_then(|(_, off)| {
+            let my = mouse_y?;
+            Some(((my - off - top) / ROW_H).round().clamp(0.0, (rows - 1) as f32) as usize)
+        });
+        let mut held = None;
+        let mut edits: Vec<(usize, String)> = Vec::new();
+        // The dragged row is drawn last, on top of the others.
+        let mut draw_order: Vec<usize> = (0..rows).collect();
+        if let Some((from, _)) = drag {
+            draw_order.retain(|&i| i != from);
+            draw_order.push(from);
+        }
+        for i in draw_order {
+            // Where this row shows: the others make room for the dragged one.
+            let (pos, ry) = match (drag, target) {
+                (Some((from, off)), Some(to)) => {
+                    if i == from {
+                        let ry = mouse_y.map_or(slot(i), |my| my - off);
+                        (to, ry.clamp(slot(0), slot(rows - 1)))
+                    } else {
+                        let pos = if from < to && i > from && i <= to {
+                            i - 1
+                        } else if from > to && i >= to && i < from {
+                            i + 1
+                        } else {
+                            i
+                        };
+                        (pos, slot(pos))
+                    }
+                }
+                _ => (i, slot(i)),
+            };
+            let row = R::new(X0 + 8.0, ry, CW - 16.0, ROW_H - 6.0);
+            let lifted = drag.is_some_and(|(from, _)| from == i);
+            let grip = R::new(row.x, row.y, 220.0, row.h);
+            let resp = ui.interact(idn("c.screen.drag", i), grip);
+            if resp.pressed {
+                held = Some(i);
+            }
+            let bg = if lifted {
+                TILE_ACTIVE
+            } else if resp.hovered {
+                TILE_HOVER
+            } else {
+                ROW
+            };
+            ui.p.rrect(row, 8.0, bg);
+            // Six dots: something to grab.
+            for (dx, dy) in
+                [(0.0, -5.0), (0.0, 0.0), (0.0, 5.0), (5.0, -5.0), (5.0, 0.0), (5.0, 5.0)]
+            {
+                ui.p.circle(row.x + 12.0 + dx, row.cy() + dy, 1.4, FAINT);
+            }
+            let name = &screens[i].name;
+            let connected = ctx.st.screens.iter().any(|s| s == name);
+            let mut x = row.x + 30.0;
+            x += ui.p.text_vc(x, row.cy(), &format!("{}.", pos + 1), FontKind::Medium, 12.5, MUTED);
+            x += 6.0;
+            let shown = ui.p.ellipsize(name, FontKind::Semi, 12.5, 150.0);
+            x += ui.p.text_vc(x, row.cy(), &shown, FontKind::Semi, 12.5, TEXT);
+            if pos == 0 {
+                let w = ui.p.text_w("Main", FontKind::Semi, 10.5) + 12.0;
+                let badge = R::new(x + 8.0, row.cy() - 9.0, w, 18.0);
+                ui.p.rrect(badge, 9.0, ACCENT_DEEP);
+                ui.p.text_center(badge, "Main", FontKind::Semi, 10.5, WHITE);
+            } else if !connected {
+                ui.p.text_vc(x + 8.0, row.cy(), "not connected", FontKind::Medium, 11.0, FAINT);
+            }
+            let fr = R::new(X0 + 290.0, row.cy() - 15.0, CW - 314.0, 30.0);
             if widgets::text_field(ui, idn("c.screen", i), fr, &mut self.screen_keys[i], "")
                 != FieldEvent::None
                 && let Some(keys) = clean_label_chars(&self.screen_keys[i].text)
             {
-                edits.push((name.clone(), keys));
+                edits.push((i, keys));
             }
         }
-        for (name, keys) in edits {
-            if ctx.cfg.screens.get(&name) != Some(&keys) {
-                ctx.cfg.screens.insert(name, keys);
+        for (i, keys) in edits {
+            if ctx.cfg.screens[i].keys != keys {
+                ctx.cfg.screens[i].keys = keys;
                 ctx.changed = true;
             }
         }
-        let by = cy + 4.0 + rows as f32 * 40.0 + 2.0;
+        match (self.drag, held) {
+            (None, Some(i)) => self.drag = mouse_y.map(|my| (i, my - slot(i))),
+            (Some((from, _)), None) => {
+                // Let go: move it, and share the keys out again in the new order.
+                if let Some(to) = target
+                    && to != from
+                    && from < ctx.cfg.screens.len()
+                {
+                    let s = ctx.cfg.screens.remove(from);
+                    ctx.cfg.screens.insert(to.min(ctx.cfg.screens.len()), s);
+                    for s in &mut ctx.cfg.screens {
+                        s.keys.clear();
+                    }
+                    ctx.changed = true;
+                }
+                self.drag = None;
+            }
+            _ => {}
+        }
+        let by = slot(rows) + 4.0;
         if widgets::button(
             ui,
             id("c.screens.reset"),
@@ -608,7 +702,9 @@ impl Settings {
             "Split them again",
             ButtonStyle::Outline,
         ) {
-            ctx.cfg.screens.clear();
+            for s in &mut ctx.cfg.screens {
+                s.keys.clear();
+            }
             ctx.changed = true;
         }
         card.bottom() + 10.0

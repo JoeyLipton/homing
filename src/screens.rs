@@ -1,72 +1,100 @@
-//! Which label keys each screen uses.
+//! Which keys each screen's labels start with.
 //!
-//! With more than one screen, every screen gets its own keys, so the first
-//! key of a label tells you which screen it's on. The keys are split by
-//! where they sit on the keyboard: with two screens, the left one gets the
-//! keys under your left hand and the right one the keys under your right
-//! hand. With three, the keyboard is cut in three, and so on.
+//! With more than one screen, every screen owns some keys, and its labels
+//! start with one of them, so the first key tells you which screen a label
+//! is on. The second key can be any key, so two keys are enough for a few
+//! hundred labels on every screen.
+//!
+//! Screens are ranked: you put your main screen first in Settings. The
+//! keys are split by where they sit on the keyboard, between the hands with
+//! two screens or in thirds with three, and the main screen gets the
+//! biggest group with the most comfortable keys.
 //!
 //! A screen keeps its keys from then on, wherever it's plugged in or
-//! placed: they're saved by the monitor's name in the config file, where
-//! they can be changed. A single screen uses every key.
+//! placed: they're saved by the monitor's name in the config file. A
+//! single screen uses every key.
 
-use std::collections::{BTreeMap, HashSet};
+use std::cmp::Reverse;
+use std::collections::HashSet;
 
-/// The keys for each screen, given left to right by their names. `column`
-/// tells how far left (0) or right a key sits on the keyboard. `saved` is
-/// what was remembered before; the second value is what to remember now,
-/// if anything changed.
+use crate::config::Screen;
+
+/// The keys each connected screen's labels start with.
+///
+/// `connected` names the screens connected now, left to right; `saved` is
+/// the remembered list, most important first (screens it doesn't know
+/// come after, left to right). A screen keeps the keys it has unless they
+/// clash with a more important screen's. Screens without keys get them
+/// from the keys left over, or, if too few are left, every connected
+/// screen gets new ones. `column` tells how far left (0) or right a key
+/// sits on the keyboard. The second value is the list to remember now, if
+/// anything changed.
 pub fn keys_for(
-    screens: &[String],
+    connected: &[String],
     alphabet: &[char],
     column: &dyn Fn(char) -> i32,
-    saved: &BTreeMap<String, String>,
-) -> (Vec<Vec<char>>, Option<BTreeMap<String, String>>) {
-    let n = screens.len();
+    saved: &[Screen],
+) -> (Vec<Vec<char>>, Option<Vec<Screen>>) {
+    let n = connected.len();
     if n < 2 || alphabet.len() < 2 * n {
         return (vec![alphabet.to_vec(); n], None);
     }
+    let rank = |name: &str| saved.iter().position(|s| s.name == name).unwrap_or(usize::MAX);
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by_key(|&i| (rank(&connected[i]), i));
     let allowed: HashSet<char> = alphabet.iter().copied().collect();
-    // Remembered keys stand, unless they clash with a screen further left.
     let mut used: HashSet<char> = HashSet::new();
-    let mut keys: Vec<Option<Vec<char>>> = screens
-        .iter()
-        .map(|name| {
-            let mut k: Vec<char> = Vec::new();
-            for c in saved.get(name)?.chars() {
-                if allowed.contains(&c) && !k.contains(&c) {
-                    k.push(c);
-                }
+    let mut keys: Vec<Option<Vec<char>>> = vec![None; n];
+    for &i in &order {
+        let Some(s) = saved.iter().find(|s| s.name == connected[i]) else { continue };
+        let mut k: Vec<char> = Vec::new();
+        for c in s.keys.chars() {
+            if allowed.contains(&c) && !k.contains(&c) {
+                k.push(c);
             }
-            if k.len() < 2 || k.iter().any(|c| used.contains(c)) {
-                return None;
-            }
+        }
+        if k.len() >= 2 && !k.iter().any(|c| used.contains(c)) {
             used.extend(k.iter().copied());
-            Some(k)
-        })
-        .collect();
-    let missing: Vec<usize> = (0..n).filter(|&i| keys[i].is_none()).collect();
+            keys[i] = Some(k);
+        }
+    }
+    let missing: Vec<usize> = order.iter().copied().filter(|&i| keys[i].is_none()).collect();
     if missing.is_empty() {
         return (keys.into_iter().map(Option::unwrap_or_default).collect(), None);
     }
-    // New screens share the keys nobody has yet. If too few are left, start
-    // over and split every key between the screens here now.
     let free: Vec<char> = alphabet.iter().copied().filter(|c| !used.contains(c)).collect();
     if free.len() >= 2 * missing.len() {
-        for (i, group) in missing.iter().zip(split(&free, column, missing.len())) {
+        let groups = ranked(split(&free, column, missing.len()), alphabet);
+        for (i, group) in missing.iter().zip(groups) {
             keys[*i] = Some(group);
         }
     } else {
-        for (k, group) in keys.iter_mut().zip(split(alphabet, column, n)) {
-            *k = Some(group);
+        for (i, group) in order.iter().zip(ranked(split(alphabet, column, n), alphabet)) {
+            keys[*i] = Some(group);
         }
     }
     let keys: Vec<Vec<char>> = keys.into_iter().map(Option::unwrap_or_default).collect();
-    let mut remember = saved.clone();
-    for (name, k) in screens.iter().zip(&keys) {
-        remember.insert(name.clone(), k.iter().collect());
+    let mut remember = saved.to_vec();
+    for &i in &order {
+        let k: String = keys[i].iter().collect();
+        match remember.iter_mut().find(|s| s.name == connected[i]) {
+            Some(s) => s.keys = k,
+            None => remember.push(Screen { name: connected[i].clone(), keys: k }),
+        }
     }
     (keys, Some(remember))
+}
+
+/// Groups of keys, best first: the biggest, then the one with the most
+/// comfortable keys (earliest in `alphabet`).
+fn ranked(mut groups: Vec<Vec<char>>, alphabet: &[char]) -> Vec<Vec<char>> {
+    let pos = |c: &char| alphabet.iter().position(|a| a == c).unwrap_or(usize::MAX);
+    groups.sort_by_cached_key(|g| {
+        let mut p: Vec<usize> = g.iter().map(pos).collect();
+        p.sort_unstable();
+        (Reverse(g.len()), p)
+    });
+    groups
 }
 
 /// Splits `keys` into `n` groups of keys that sit side by side on the
@@ -169,13 +197,36 @@ mod tests {
         assert_eq!(g.iter().map(Vec::len).collect::<Vec<_>>(), [2, 2]);
     }
 
+    fn names(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn list(v: &[(&str, &str)]) -> Vec<Screen> {
+        v.iter().map(|(n, k)| Screen { name: n.to_string(), keys: k.to_string() }).collect()
+    }
+
     #[test]
-    fn screens_keep_their_keys() {
-        let names = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        let saved = BTreeMap::new();
-        // The LG on the left, the laptop on the right.
+    fn the_main_screen_gets_the_most_keys() {
+        // The laptop first, though it's on the right.
+        let saved = list(&[("Built-in", ""), ("LG", "")]);
         let (k, remember) =
             keys_for(&names(&["LG", "Built-in"]), &abc(ALL), &qwerty_column, &saved);
+        assert_eq!(text(&k), ["jklhuiopnmy", "asdfgqwerzxcvtb"]);
+        let remember = remember.expect("new keys to save");
+        assert_eq!(remember[0].name, "Built-in");
+        assert_eq!(remember[0].keys, "asdfgqwerzxcvtb");
+        // Three screens: the main one gets the third with a, s and d.
+        let saved = list(&[("Asus", ""), ("LG", ""), ("Built-in", "")]);
+        let (k, _) =
+            keys_for(&names(&["LG", "Built-in", "Asus"]), &abc(ALL), &qwerty_column, &saved);
+        assert!(k[2].starts_with(&['a', 's', 'd']), "{:?}", text(&k));
+        assert!(k[0].len() >= k[1].len(), "{:?}", text(&k));
+    }
+
+    #[test]
+    fn screens_keep_their_keys() {
+        // New screens: left to right.
+        let (k, remember) = keys_for(&names(&["LG", "Built-in"]), &abc(ALL), &qwerty_column, &[]);
         let remember = remember.expect("first time: something to save");
         assert!(k[0].contains(&'a') && k[1].contains(&'j'));
         // Moved to the other side: same keys.
@@ -187,10 +238,13 @@ mod tests {
         // A third screen and no keys left over: split again for three.
         let (k3, again) =
             keys_for(&names(&["Asus", "LG", "Built-in"]), &abc(ALL), &qwerty_column, &remember);
-        assert!(again.is_some());
+        let again = again.expect("new keys");
         assert_eq!(k3.len(), 3);
         let all: HashSet<char> = k3.iter().flatten().copied().collect();
         assert_eq!(all.len(), 26);
+        // The LG was first, so it keeps the best keys.
+        assert_eq!(again[0].name, "LG");
+        assert!(k3[1].starts_with(&['a', 's', 'd']), "{:?}", text(&k3));
         // One screen: every key.
         let (one, again) = keys_for(&names(&["LG"]), &abc(ALL), &qwerty_column, &remember);
         assert_eq!(one[0].len(), 26);
@@ -199,11 +253,8 @@ mod tests {
 
     #[test]
     fn hand_edited_keys_that_clash_are_replaced() {
-        let mut saved = BTreeMap::new();
-        saved.insert("A".to_string(), "asdf".to_string());
-        saved.insert("B".to_string(), "fjkl".to_string());
-        let names = vec!["A".to_string(), "B".to_string()];
-        let (k, remember) = keys_for(&names, &abc(ALL), &qwerty_column, &saved);
+        let saved = list(&[("A", "asdf"), ("B", "fjkl")]);
+        let (k, remember) = keys_for(&names(&["A", "B"]), &abc(ALL), &qwerty_column, &saved);
         assert_eq!(k[0], abc("asdf"));
         assert!(!k[1].contains(&'f') && k[1].len() >= 2);
         assert!(remember.is_some());

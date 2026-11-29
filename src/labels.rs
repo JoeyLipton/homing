@@ -1,7 +1,9 @@
 //! Picking the letters for each label.
 //!
 //! Labels in one view all have the same length, so no label is the start
-//! of another and you always know how many keys to press. The most
+//! of another and you always know how many keys to press. (With more than
+//! one screen, each screen's labels start with keys of its own, and the
+//! length is the same on each screen.) The most
 //! comfortable combinations (home row first) are used first, and they're
 //! handed out in reading order, so labels that start with the same letter
 //! sit near each other.
@@ -20,50 +22,74 @@ use crate::a11y::Rect;
 /// `n` labels of equal length from `alphabet`, most comfortable first,
 /// sorted alphabetically (by the alphabet's own order).
 pub fn codes(n: usize, alphabet: &[char], min_len: usize) -> Vec<String> {
-    if n == 0 || alphabet.len() < 2 {
+    codes_from(n, alphabet, alphabet, min_len)
+}
+
+/// Like `codes`, but the first key of each label comes from `first` and
+/// the others from `rest`.
+pub fn codes_from(n: usize, first: &[char], rest: &[char], min_len: usize) -> Vec<String> {
+    if n == 0 || first.is_empty() || rest.len() < 2 {
         return Vec::new();
     }
-    let k = alphabet.len();
     let mut len = min_len.max(1);
-    while k.checked_pow(len as u32).is_some_and(|c| c < n) {
+    while room(first, rest, len).is_some_and(|c| c < n) {
         len += 1;
     }
-    let mut all = comfortable(alphabet, len, n);
+    let mut all = comfortable(first, rest, len, n);
     all.truncate(n);
-    let pos = |c: char| alphabet.iter().position(|&a| a == c).unwrap_or(usize::MAX);
-    all.sort_by(|a, b| a.chars().map(pos).cmp(b.chars().map(pos)));
+    let pos = |set: &[char], c: char| set.iter().position(|&a| a == c).unwrap_or(usize::MAX);
+    let key = |s: &String| -> Vec<usize> {
+        s.chars().enumerate().map(|(i, c)| pos(if i == 0 { first } else { rest }, c)).collect()
+    };
+    all.sort_by_key(key);
     all
 }
 
-/// At least `n` codes of length `len`, cheapest first. The cost of a code is
-/// the sum of its letters' positions in the alphabet (so "aa" beats "az").
-fn comfortable(alphabet: &[char], len: usize, n: usize) -> Vec<String> {
-    let k = alphabet.len();
-    // Only letters up to some position are needed for n codes; widen until
+/// How many labels of length `len` there are (None if too many to count).
+fn room(first: &[char], rest: &[char], len: usize) -> Option<usize> {
+    rest.len().checked_pow(len as u32 - 1)?.checked_mul(first.len())
+}
+
+/// At least `n` codes of length `len` (first key from `first`, the others
+/// from `rest`), cheapest first. The cost of a code is the sum of its
+/// keys' positions in their lists (so "aa" beats "az").
+fn comfortable(first: &[char], rest: &[char], len: usize, n: usize) -> Vec<String> {
+    // Only keys up to some position are needed for n codes; widen until
     // there are enough.
+    let most = first.len().max(rest.len());
     let mut limit = 1;
-    while limit < k && limit.pow(len as u32) < n {
+    let fits = |limit: usize| {
+        room(&first[..limit.min(first.len())], &rest[..limit.min(rest.len())], len)
+            .is_none_or(|c| c >= n)
+    };
+    while limit < most && !fits(limit) {
         limit += 1;
     }
+    let cap = |i: usize| if i == 0 { limit.min(first.len()) } else { limit.min(rest.len()) };
     let mut out: Vec<(usize, usize, Vec<usize>)> = Vec::new();
     let mut idx = vec![0usize; len];
     loop {
         let cost: usize = idx.iter().sum();
         let worst = *idx.iter().max().unwrap_or(&0);
         out.push((cost, worst, idx.clone()));
-        // Odometer over 0..limit.
+        // Odometer over 0..cap(i).
         let mut i = len;
         loop {
             if i == 0 {
                 out.sort();
                 return out
                     .into_iter()
-                    .map(|(_, _, v)| v.into_iter().map(|j| alphabet[j]).collect())
+                    .map(|(_, _, v)| {
+                        v.into_iter()
+                            .enumerate()
+                            .map(|(i, j)| if i == 0 { first[j] } else { rest[j] })
+                            .collect()
+                    })
                     .collect();
             }
             i -= 1;
             idx[i] += 1;
-            if idx[i] < limit {
+            if idx[i] < cap(i) {
                 break;
             }
             idx[i] = 0;
@@ -177,10 +203,27 @@ impl Store {
     }
 
     /// Labels for `ids` (in reading order), reusing remembered ones where
-    /// they still fit.
-    pub fn assign(&mut self, app: &str, ids: &[Identity], alphabet: &[char]) -> Vec<String> {
-        let len = if ids.len() <= alphabet.len().pow(2) { 2 } else { 3 };
-        let valid: HashSet<char> = alphabet.iter().copied().collect();
+    /// they still fit. Each label starts with a key from `first`; the
+    /// others come from `rest`.
+    pub fn assign(
+        &mut self,
+        app: &str,
+        ids: &[Identity],
+        first: &[char],
+        rest: &[char],
+    ) -> Vec<String> {
+        if first.is_empty() || rest.len() < 2 {
+            return vec![String::new(); ids.len()];
+        }
+        let len = if ids.len() <= first.len() * rest.len() { 2 } else { 3 };
+        let starts: HashSet<char> = first.iter().copied().collect();
+        let valid: HashSet<char> = rest.iter().copied().collect();
+        let fits = |label: &str| {
+            label
+                .chars()
+                .enumerate()
+                .all(|(i, c)| if i == 0 { starts.contains(&c) } else { valid.contains(&c) })
+        };
         self.clock += 1;
         let now = self.clock;
         let entry = self.apps.entry(app.to_string()).or_default();
@@ -189,7 +232,7 @@ impl Store {
         for (i, id) in ids.iter().enumerate() {
             if let Some((label, _)) = entry.labels.get(&id.0)
                 && label.chars().count() == len
-                && label.chars().all(|c| valid.contains(&c))
+                && fits(label)
                 && !used.contains(label)
             {
                 used.insert(label.clone());
@@ -197,10 +240,10 @@ impl Store {
             }
         }
         // New buttons get the most comfortable labels nobody else has.
-        let total = alphabet.len().pow(len as u32);
-        let mut pool = comfortable(alphabet, len, total.min(ids.len() + used.len() + 1))
+        let total = room(first, rest, len).unwrap_or(usize::MAX);
+        let mut pool = comfortable(first, rest, len, total.min(ids.len() + used.len() + 1))
             .into_iter()
-            .chain(codes(total, alphabet, len))
+            .chain(codes_from(total, first, rest, len))
             .filter(|c| !used.contains(c));
         let mut handed: HashSet<String> = HashSet::new();
         let labels: Vec<String> = out
@@ -274,6 +317,19 @@ mod tests {
     }
 
     #[test]
+    fn first_keys_from_one_list_the_rest_from_another() {
+        // A screen that owns j, k and l: labels start with those, and go on
+        // with any key. Two keys each, even for three labels.
+        let c = codes_from(3, &abc("jkl"), &abc("asdfjkl"), 2);
+        assert_eq!(c, ["ja", "js", "ka"]);
+        // 3 x 7 = 21 two-key labels fit; 22 need three keys.
+        assert!(codes_from(21, &abc("jkl"), &abc("asdfjkl"), 2).iter().all(|s| s.len() == 2));
+        let long = codes_from(22, &abc("jkl"), &abc("asdfjkl"), 2);
+        assert!(long.iter().all(|s| s.len() == 3 && s.starts_with(['j', 'k', 'l'])));
+        assert!(prefix_free(&long));
+    }
+
+    #[test]
     fn rows_then_columns() {
         let rects =
             [Rect::new(200, 10, 50, 20), Rect::new(10, 12, 50, 16), Rect::new(10, 100, 50, 20)];
@@ -286,16 +342,16 @@ mod tests {
         let alpha = abc("asdfjkl");
         let win = Rect::new(0, 0, 800, 600);
         let id = |name: &str| Identity::new(43, name, Rect::new(0, 0, 10, 10), win, 0);
-        let first = s.assign("app", &[id("Back"), id("Forward"), id("Reload")], &alpha);
+        let first = s.assign("app", &[id("Back"), id("Forward"), id("Reload")], &alpha, &alpha);
         assert!(first.iter().all(|l| l.len() == 2));
         // Next time, a new button shows up first and Back is gone.
-        let second = s.assign("app", &[id("Home"), id("Reload"), id("Forward")], &alpha);
+        let second = s.assign("app", &[id("Home"), id("Reload"), id("Forward")], &alpha, &alpha);
         assert_eq!(second[1], first[2], "Reload kept its label");
         assert_eq!(second[2], first[1], "Forward kept its label");
         assert_ne!(second[0], second[1]);
         assert_ne!(second[0], second[2]);
         // Another app doesn't share labels.
-        let other = s.assign("other", &[id("Reload")], &alpha);
+        let other = s.assign("other", &[id("Reload")], &alpha, &alpha);
         assert_eq!(other.len(), 1);
     }
 

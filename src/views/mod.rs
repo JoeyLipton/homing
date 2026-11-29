@@ -55,6 +55,8 @@ pub struct Status {
     pub chromium_pending: Vec<String>,
     pub stats: StatsView,
     pub remembered_labels: usize,
+    /// The monitors connected now, by name.
+    pub screens: Vec<String>,
     pub sound_player: bool,
     pub config_path: String,
     /// A message from the last thing the user did, like "Set up 3 apps".

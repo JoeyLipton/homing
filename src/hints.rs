@@ -722,8 +722,10 @@ fn menu_bar_items(targets: &[Target]) -> Vec<bool> {
 
 /// Orders targets and gives them labels (fresh or remembered).
 ///
-/// Each screen's targets get labels made of that screen's keys: `screen[i]`
-/// is target i's screen and `keys[s]` the keys of screen s. On a screen,
+/// Each screen's labels start with that screen's keys: `screen[i]` is
+/// target i's screen and `first[s]` the keys labels on screen s start
+/// with; the other keys of a label come from `rest`. Labels have at least
+/// `min_len` keys. On a screen,
 /// the focused window's targets come first (so they get the most
 /// comfortable labels), then the other windows' in reading order, each
 /// window's own targets in reading order too.
@@ -732,13 +734,15 @@ fn menu_bar_items(targets: &[Target]) -> Vec<bool> {
 pub fn label_targets(
     targets: &mut Vec<Target>,
     screen: &[usize],
-    keys: &[Vec<char>],
+    first: &[Vec<char>],
+    rest: &[char],
+    min_len: usize,
     focused: Rect,
     mut stable: Option<(&mut labels::Store, &[String])>,
 ) -> Vec<String> {
     let mut order: Vec<usize> = Vec::with_capacity(targets.len());
     let mut out: Vec<String> = Vec::with_capacity(targets.len());
-    for (s, alphabet) in keys.iter().enumerate() {
+    for (s, starts) in first.iter().enumerate() {
         let mine: Vec<usize> = (0..targets.len()).filter(|&i| screen[i] == s).collect();
         if mine.is_empty() {
             continue;
@@ -777,9 +781,9 @@ pub fn label_targets(
                     })
                     .collect();
                 let name = names.get(s).map(String::as_str).unwrap_or("screen");
-                store.assign(&format!("screen:{name}"), &ids, alphabet)
+                store.assign(&format!("screen:{name}"), &ids, starts, rest)
             }
-            None => labels::codes(here.len(), alphabet, 1),
+            None => labels::codes_from(here.len(), starts, rest, min_len),
         };
         out.extend(codes);
     }
@@ -826,6 +830,8 @@ mod tests {
             &mut ts,
             &screen,
             std::slice::from_ref(&alphabet),
+            &alphabet,
+            1,
             Rect::new(0, 0, 800, 600),
             None,
         );
@@ -859,13 +865,13 @@ mod tests {
         }
         let screen: Vec<usize> = ts.iter().map(|t| usize::from(t.window == right)).collect();
         let keys = vec!["asdf".chars().collect::<Vec<_>>(), "jkl".chars().collect()];
-        let labels = label_targets(&mut ts, &screen, &keys, left_b, None);
+        let all: Vec<char> = "asdfjkl".chars().collect();
+        let labels = label_targets(&mut ts, &screen, &keys, &all, 2, left_b, None);
         for (t, l) in ts.iter().zip(&labels) {
             let mine = if t.window == right { "jkl" } else { "asdf" };
-            assert!(l.chars().all(|c| mine.contains(c)), "{l} on {:?}", t.window);
+            assert!(l.starts_with(|c| mine.contains(c)), "{l} on {:?}", t.window);
         }
-        // Right screen: 5 targets, 3 keys, so two letters; left: 6
-        // targets, 4 keys, two letters too.
+        // Always two keys, even where one would do.
         assert!(labels.iter().all(|l| l.len() == 2), "{labels:?}");
         // The focused window comes first on its screen.
         assert_eq!(ts[0].window, left_b);
