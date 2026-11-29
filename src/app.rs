@@ -129,6 +129,8 @@ pub struct App {
     thumbs: Thumbs,
     /// When to snapshot the focused window.
     thumb_at: Option<Instant>,
+    /// When to ask the focused window's app for its buttons ahead of time.
+    warm_at: Option<Instant>,
     stats: Stats,
     sound: Player,
     tray: Tray,
@@ -212,6 +214,7 @@ impl App {
             chain_at: None,
             thumbs: Thumbs::default(),
             thumb_at: None,
+            warm_at: None,
             stats: Stats::load(),
             sound: Player::new(),
             tray: Tray::new(),
@@ -313,10 +316,11 @@ impl App {
     }
 
     fn timeout_ms(&self) -> i32 {
-        let mut next = [self.chain_at, self.thumb_at, self.stats.save_due(), self.redock_at]
-            .into_iter()
-            .flatten()
-            .min();
+        let mut next =
+            [self.chain_at, self.thumb_at, self.warm_at, self.stats.save_due(), self.redock_at]
+                .into_iter()
+                .flatten()
+                .min();
         if let Mode::Scroll { scroll, .. } = &self.mode {
             for t in [scroll.next_tick(), scroll.auto_exit_at()].into_iter().flatten() {
                 next = Some(next.map_or(t, |n| n.min(t)));
@@ -345,6 +349,10 @@ impl App {
             self.stats.save();
         }
         self.sound.reap();
+        if self.warm_at.is_some_and(|t| now >= t) {
+            self.warm_at = None;
+            self.warm_up();
+        }
         if let Some(t) = self.thumb_at
             && now >= t
         {
@@ -528,6 +536,9 @@ impl App {
                     && self.xc.active_window() != focus.win
                 {
                     self.leave_mode();
+                }
+                if matches!(self.mode, Mode::Idle) {
+                    self.warm_at = Some(Instant::now() + Duration::from_millis(300));
                 }
                 // Snapshot the newly focused window once it has settled.
                 if self.cfg.windows.thumbnails {
@@ -814,6 +825,27 @@ impl App {
             }
         }
         None
+    }
+
+    /// Asks the focused window's app for its buttons ahead of time: browsers
+    /// build a page's tree only when something asks, and the first answer
+    /// would otherwise be just the toolbar.
+    fn warm_up(&mut self) {
+        if !matches!(self.mode, Mode::Idle) {
+            return;
+        }
+        let focus = self.focus();
+        if focus.class.is_empty() || self.cfg.ignores(&focus.class) {
+            return;
+        }
+        let Some(win) = focus.win else { return };
+        let info =
+            a11y::WindowInfo { pid: self.xc.pid(win), title: self.xc.title(win), rect: focus.rect };
+        if let Some(a) = self.a11y()
+            && let Ok(Some(frame)) = a.find_frame(&info)
+        {
+            a.warm_up(&frame, &info);
+        }
     }
 
     /// Clickable things in the focused window, from the app itself.

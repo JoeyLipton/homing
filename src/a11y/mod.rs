@@ -243,6 +243,8 @@ pub struct A11y {
     /// Bus names that don't support Cache either.
     no_cache: HashSet<String>,
     toolkits: HashMap<String, String>,
+    /// Windows we've asked about before.
+    warmed: HashSet<Obj>,
 }
 
 /// How long one round of calls may take before we give up on an app.
@@ -259,6 +261,7 @@ impl A11y {
             no_collection: HashSet::new(),
             no_cache: HashSet::new(),
             toolkits: HashMap::new(),
+            warmed: HashSet::new(),
         })
     }
 
@@ -447,7 +450,36 @@ impl A11y {
     }
 
     /// Everything clickable and scrollable that's visible in `frame`.
+    ///
+    /// Browsers build the tree for a page only once something asks for it,
+    /// so the first answer from a new browser window can be just the
+    /// toolbar. The first time we see a window, a browser answer without a
+    /// page gets asked again, briefly.
     pub fn collect(&mut self, frame: &Obj, win: &WindowInfo) -> dbus::Res<Found> {
+        let start = Instant::now();
+        let mut found = self.collect_once(frame, win)?;
+        if self.warmed.insert(frame.clone()) {
+            let toolkit = self.toolkit(&frame.bus).to_ascii_lowercase();
+            let browser = toolkit == "gecko" || toolkit == "chromium";
+            for _ in 0..3 {
+                if !browser || found.scrollables.iter().any(|e| e.role == role::DOCUMENT_WEB) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(120));
+                found = self.collect_once(frame, win)?;
+            }
+        }
+        found.took = start.elapsed();
+        Ok(found)
+    }
+
+    /// Asks a window for its buttons once and throws the answer away, so a
+    /// browser builds its page tree before it's needed.
+    pub fn warm_up(&mut self, frame: &Obj, win: &WindowInfo) {
+        let _ = self.collect_once(frame, win);
+    }
+
+    fn collect_once(&mut self, frame: &Obj, win: &WindowInfo) -> dbus::Res<Found> {
         let start = Instant::now();
         self.conn.discard_stale();
         let (coord, dx, dy) = self.coords(frame, win);
