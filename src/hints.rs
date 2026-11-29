@@ -662,9 +662,9 @@ fn place_labels(fonts: &mut Fonts, targets: &mut [Target], style: &LabelStyle, s
             }
             cand = Rect::new(x, y, w, h);
         }
-        // Keep it on screen.
-        let x = cand.x.clamp(bounds.x, (bounds.right() - w).max(bounds.x));
-        let y = cand.y.clamp(bounds.y, (bounds.bottom() - h).max(bounds.y));
+        // Nudging may have pushed it out (into a title bar, say): back in.
+        let x = cand.x.clamp(area.x, (area.right() - w).max(area.x));
+        let y = cand.y.clamp(area.y, (area.bottom() - h).max(area.y));
         t.label_rect = Rect::new(x, y, w, h);
         placed.push(t.label_rect);
     }
