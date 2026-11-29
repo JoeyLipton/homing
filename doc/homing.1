@@ -1,0 +1,168 @@
+.TH HOMING 1 "2026-11-28" "Homing 0.1.0" "User Commands"
+.SH NAME
+homing \- click, scroll and switch windows from the keyboard
+.SH SYNOPSIS
+.B homing
+.RI [ command ]
+.SH DESCRIPTION
+.B homing
+puts a short label on every button, link and text field in the focused
+window. Type a label and Homing clicks it. It also scrolls from the
+keyboard, and shows every window on every workspace so you can jump to
+one.
+.PP
+Homing finds buttons through the Linux accessibility system (AT\-SPI), the
+same way a screen reader does. For apps that don't take part (terminals,
+games), it looks for words and icons in a picture of the window, and a
+grid can click anywhere.
+.PP
+With no command,
+.B homing
+starts the daemon, or opens the settings window if it's already running.
+It's meant to be started with your window manager, for example in an i3
+config:
+.PP
+.RS
+exec \-\-no\-startup\-id homing
+.RE
+.SH COMMANDS
+.TP
+.BR click " [" right | middle | double ]
+Show labels on the focused window and click the one you type.
+.TP
+.B search
+Show labels and start searching their text right away.
+.TP
+.B scroll
+Scroll the focused window from the keyboard.
+.TP
+.B windows
+Show every window as a card, and switch to the one you type.
+.TP
+.B grid
+Click anywhere using a grid: a cell, then a spot inside it.
+.TP
+.BR settings " [" \fIpage\fR ]
+Open the settings window: general, clicking, scrolling, windows,
+shortcuts, apps, stats or about.
+.TP
+.BR pause ", " resume ", " toggle
+Stop or start answering shortcuts.
+.TP
+.BR status " [" \-\-json ]
+Show whether Homing runs and which mode is active. The JSON form also
+lists the labels on screen.
+.TP
+.B check
+Check that everything Homing needs is set up, and list each open window
+with how many things it shows Homing to click.
+.TP
+.BR setup " [" \-\-yes "] [" \-\-undo ]
+Turn the session's accessibility switch on, and add
+.B \-\-force\-renderer\-accessibility
+to apps built on Chromium (Chrome, Chromium, Electron apps, VS Code,
+Spotify, Discord) through their flags files or a desktop entry in
+.IR ~/.local/share/applications .
+.B \-\-undo
+takes the flag out again.
+.TP
+.BR accessibility " " on | off | status
+Turn the session's accessibility switch on or off.
+.TP
+.BR dump " [" \-\-json ]
+List what Homing sees in the focused window, and how long it took.
+.TP
+.B stats
+Show usage totals: today, all time, the streak and your top apps.
+.TP
+.BR reload ", " quit
+Reread the config file, or stop the daemon.
+.SH KEYS
+.SS Click mode
+.TP
+.I label letters
+Click the labelled thing. Hold Shift for a right click, Ctrl for a middle
+click or Alt for a double click.
+.TP
+.B /
+Search the text of buttons and links. Tab moves between matches and
+Return clicks.
+.TP
+.B Tab
+Switch to the grid.
+.TP
+.B Backspace
+Undo a letter.
+.TP
+.B Escape
+Close.
+.SS Scroll mode
+.TP
+.BR j " " k
+Scroll down and up (hold to keep going, Shift for faster).
+.TP
+.BR h " " l
+Scroll left and right.
+.TP
+.BR d " " u
+Half a page down and up.
+.TP
+.BR gg " " G
+Top and bottom.
+.TP
+.BR 1 \- 9 ", " Tab
+Pick another scrollable area.
+.TP
+.BR Escape ", " q ", " Return
+Done.
+.SS Window overview
+.TP
+.I label
+Go to that window. Hold Shift to bring it to the current workspace.
+.TP
+.B /
+Find a window by title or app.
+.SH SHORTCUTS
+The defaults are
+.B Super+C
+(click),
+.B Super+Shift+S
+(scroll) and
+.B Super+O
+(windows). A shortcut can also be a modifier tapped on its own, like
+.BR Ctrl_R .
+With
+.B caps_lock_hyper
+on, Caps Lock becomes a Hyper key with a modifier of its own, so
+.B Hyper+space
+and the like are free.
+.SH FILES
+.TP
+.I ~/.config/homing/homing.toml
+Settings. The settings window saves here, and edits apply as soon as the
+file is saved.
+.TP
+.I ~/.local/state/homing/stats.json
+Daily usage totals.
+.TP
+.I ~/.local/state/homing/labels.json
+Remembered labels, with stable labels on.
+.TP
+.I ~/.local/state/homing/hyper.json
+The original Caps Lock mapping, while Caps Lock is Hyper.
+.SH ENVIRONMENT
+.TP
+.B AT_SPI_BUS_ADDRESS
+The accessibility bus, if not the one at\-spi\-bus\-launcher provides.
+.TP
+.B HOMING_DEBUG
+When set, the daemon logs what it finds and how long it took.
+.SH EXIT STATUS
+0 on success, 1 on failure, 2 for a bad command, and 3 from
+.B status
+when Homing isn't running.
+.SH SEE ALSO
+.BR i3 (1),
+.BR picom (1)
+.PP
+https://github.com/JoeyLipton/homing

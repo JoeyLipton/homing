@@ -1,0 +1,57 @@
+# Builds Homing from the checkout this file lives in:
+#
+#   cd packaging/arch && makepkg -si
+#
+# To publish on the AUR, point `source` at the public git repository instead.
+
+pkgname=homing-git
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Click, scroll and switch windows from the keyboard on X11'
+arch=('x86_64' 'aarch64')
+url='https://github.com/JoeyLipton/homing'
+license=('MIT')
+depends=('gcc-libs' 'glibc' 'at-spi2-core')
+makedepends=('cargo' 'git')
+optdepends=(
+  'picom: see-through labels with rounded corners'
+  'pipewire: sounds (pw-play)'
+)
+provides=('homing')
+conflicts=('homing')
+# Cargo already strips the binary (see Cargo.toml), so there's nothing for a -debug package.
+options=('!debug')
+source=("homing::git+file://${startdir}/../..")
+sha256sums=('SKIP')
+
+pkgver() {
+  cd homing
+  local version
+  version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+  printf '%s.r%s.g%s' "$version" "$(git rev-list --count HEAD)" "$(git rev-parse --short HEAD)"
+}
+
+prepare() {
+  cd homing
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  cd homing
+  CARGO_TARGET_DIR=target cargo build --frozen --release
+}
+
+check() {
+  cd homing
+  cargo test --frozen
+}
+
+package() {
+  cd homing
+  install -Dm755 target/release/homing -t "$pkgdir/usr/bin/"
+  install -Dm644 assets/homing.desktop -t "$pkgdir/usr/share/applications/"
+  install -Dm644 assets/homing.svg -t "$pkgdir/usr/share/icons/hicolor/scalable/apps/"
+  install -Dm644 doc/homing.1 -t "$pkgdir/usr/share/man/man1/"
+  install -Dm644 README.md -t "$pkgdir/usr/share/doc/$pkgname/"
+  install -Dm644 LICENSE assets/fonts/OFL-Manrope.txt -t "$pkgdir/usr/share/licenses/$pkgname/"
+}

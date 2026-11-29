@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Homing
+GenericName=Keyboard clicking
+Comment=Click, scroll and switch windows from the keyboard
+Exec=homing
+Icon=homing
+Terminal=false
+Categories=Utility;Accessibility;
+Keywords=keyboard;click;hints;mouse;scroll;vim;homerow;

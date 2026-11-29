@@ -1,0 +1,34 @@
+name: Bug report
+description: Something in Homing doesn't work as expected
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: What you did, what you expected, and what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: check
+    attributes:
+      label: Output of `homing check`
+      description: It lists what works and what doesn't. If an app gets no labels, `homing dump` with that app focused helps too.
+      render: shell
+  - type: input
+    id: version
+    attributes:
+      label: Homing version
+      description: Output of `homing --version`.
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: Distribution, window manager and compositor
+      description: For example "Arch Linux, i3 4.25, picom 13".
+  - type: input
+    id: app
+    attributes:
+      label: App involved
+      description: The app you were clicking or scrolling in, and its version, if it matters.
