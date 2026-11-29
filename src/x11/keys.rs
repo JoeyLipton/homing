@@ -201,7 +201,7 @@ pub const TAPS: &[(&str, &str, u32)] = &[
 
 /// The keysym of a tap shortcut ("Ctrl_R", "Control_R"…), if it is one.
 pub fn parse_tap(s: &str) -> Option<u32> {
-    let s = s.trim().replace("Control", "Ctrl");
+    let s = s.trim().to_ascii_lowercase().replace("control", "ctrl");
     TAPS.iter().find(|(n, _, _)| n.eq_ignore_ascii_case(&s)).map(|t| t.2)
 }
 
