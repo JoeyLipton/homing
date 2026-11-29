@@ -79,6 +79,10 @@ pub struct Settings {
     chars: TextBuf,
     chars_error: bool,
     scroll_keys: [TextBuf; 8],
+    /// Each screen's keys as they're being edited, and what the config
+    /// held when they were filled in.
+    screen_keys: Vec<TextBuf>,
+    screen_seen: Vec<(String, String)>,
     pub recording: Option<Action>,
     confirm: Option<&'static str>,
 }
@@ -92,6 +96,8 @@ impl Settings {
             chars: TextBuf::default(),
             chars_error: false,
             scroll_keys: Default::default(),
+            screen_keys: Vec::new(),
+            screen_seen: Vec::new(),
             recording: None,
             confirm: None,
         }
@@ -452,6 +458,7 @@ impl Settings {
             ctx.changed = true;
         }
         y = card.bottom() + 10.0;
+        y = self.screen_keys_card(ui, ctx, y);
 
         let toggles: [(&str, &str, &str, bool); 4] = [
             (
@@ -533,6 +540,75 @@ impl Settings {
         );
         if let Some(i) = picked {
             ctx.cfg.click.image_detection = opts[i];
+            ctx.changed = true;
+        }
+        card.bottom() + 10.0
+    }
+
+    /// The keys each screen's labels use, when there's more than one.
+    fn screen_keys_card(&mut self, ui: &mut Ui, ctx: &mut Ctx, y: f32) -> f32 {
+        let screens: Vec<(String, String)> =
+            ctx.cfg.screens.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        let editing = (0..self.screen_keys.len()).any(|i| ui.focused(idn("c.screen", i)));
+        if screens != self.screen_seen && !editing {
+            self.screen_keys = screens
+                .iter()
+                .map(|(_, keys)| {
+                    let mut b = TextBuf::default();
+                    b.set(keys);
+                    b
+                })
+                .collect();
+            self.screen_seen = screens.clone();
+        }
+        let rows = self.screen_keys.len().min(screens.len());
+        let extra = if rows == 0 { 22.0 } else { rows as f32 * 40.0 + 40.0 };
+        let (card, cy) = Self::row(
+            ui,
+            y,
+            "Keys for each screen",
+            "With more than one screen, each screen's labels use keys of their own, so the first key tells you which screen a label is on. A screen keeps its keys wherever it's plugged in.",
+            extra,
+            0.0,
+        );
+        if rows == 0 {
+            ui.p.text(
+                X0 + 16.0,
+                cy + 2.0,
+                "Filled in the first time Homing sees more than one screen.",
+                FontKind::Medium,
+                11.5,
+                MUTED,
+            );
+            return card.bottom() + 10.0;
+        }
+        let mut edits: Vec<(String, String)> = Vec::new();
+        for (i, (name, _)) in screens.iter().enumerate().take(rows) {
+            let ry = cy + 4.0 + i as f32 * 40.0;
+            ui.p.text_vc(X0 + 16.0, ry + 16.0, name, FontKind::Medium, 12.5, TEXT);
+            let fr = R::new(X0 + 220.0, ry, CW - 236.0, 32.0);
+            if widgets::text_field(ui, idn("c.screen", i), fr, &mut self.screen_keys[i], "")
+                != FieldEvent::None
+                && let Some(keys) = clean_label_chars(&self.screen_keys[i].text)
+            {
+                edits.push((name.clone(), keys));
+            }
+        }
+        for (name, keys) in edits {
+            if ctx.cfg.screens.get(&name) != Some(&keys) {
+                ctx.cfg.screens.insert(name, keys);
+                ctx.changed = true;
+            }
+        }
+        let by = cy + 4.0 + rows as f32 * 40.0 + 2.0;
+        if widgets::button(
+            ui,
+            id("c.screens.reset"),
+            R::new(X0 + 16.0, by, 150.0, 28.0),
+            "Split them again",
+            ButtonStyle::Outline,
+        ) {
+            ctx.cfg.screens.clear();
             ctx.changed = true;
         }
         card.bottom() + 10.0

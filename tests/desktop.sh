@@ -2,8 +2,9 @@
 # Desktop smoke test: runs Homing in a throwaway X session (Xvfb, i3 with
 # i3bar, picom, a private D-Bus and accessibility bus) and checks what unit
 # tests can't reach: labels on a real GTK dialog, clicking by typing a
-# label, image detection in a terminal, the grid, scroll mode, the window
-# overview, the tray icon, the settings window and live config edits.
+# label, labels in a window without focus, image detection in a terminal,
+# the grid, scroll mode, the window overview, the tray icon, the settings
+# window and live config edits.
 #
 #   tests/desktop.sh [path/to/homing]
 #
@@ -276,6 +277,22 @@ wait_for "scroll mode starts" 5 mode_is scroll
 xdotool key k k k
 xdotool key Escape
 wait_for "Escape leaves scroll mode" 5 mode_is idle
+
+# ---- every window on screen ----------------------------------------------
+
+# A dialog over the terminal, with the terminal focused: the dialog's
+# buttons get labels too, and typing one clicks it.
+pid=$(dialog)
+pids+=("$pid")
+wait_for "a dialog opens over the terminal" 10 xdotool search --name '^Homing test$'
+focus_title "Homing terminal"
+sleep 0.5
+"$HOMING" click
+wait_for "click mode labels the dialog that doesn't have focus" 10 has_label_for Banana
+xdotool type --delay 80 "$(label_for Banana)"
+wait_for "typing its label clicks it" 10 test -s "$WORK/dialog.code"
+[ "$(clicked)" = 20 ] || fail "the dialog says $(clicked) was clicked, not Banana (20)"
+ok "it clicked Banana in the other window"
 
 # ---- the window overview ------------------------------------------------
 

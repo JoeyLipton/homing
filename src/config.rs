@@ -4,6 +4,7 @@
 //! Values that don't make sense fall back to the default instead of
 //! rejecting the whole file.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Deserializer, Serialize};
@@ -286,6 +287,9 @@ pub struct Config {
     pub windows: Windows,
     /// WM_CLASS names of apps Homing stays out of.
     pub ignored_apps: Vec<String>,
+    /// With more than one screen, the label keys each screen uses, by
+    /// monitor name. Filled in the first time Homing sees a screen.
+    pub screens: BTreeMap<String, String>,
 }
 
 impl Default for Config {
@@ -302,6 +306,7 @@ impl Default for Config {
             scroll: Scroll::default(),
             windows: Windows::default(),
             ignored_apps: Vec::new(),
+            screens: BTreeMap::new(),
         }
     }
 }
@@ -347,6 +352,10 @@ impl Config {
         }
         self.ignored_apps.retain(|a| !a.trim().is_empty());
         self.ignored_apps.dedup();
+        for keys in self.screens.values_mut() {
+            *keys = clean_label_chars(keys).unwrap_or_default();
+        }
+        self.screens.retain(|name, keys| !name.trim().is_empty() && !keys.is_empty());
     }
 
     pub fn load() -> Config {

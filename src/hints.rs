@@ -16,7 +16,7 @@ use crate::ui::{Col, Fonts};
 use crate::x11::input::ClickKind;
 use crate::x11::keys::{ALT, CONTROL, Key, SHIFT, sym};
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Target {
     /// The element, in screen pixels.
     pub rect: Rect,
@@ -25,6 +25,11 @@ pub struct Target {
     pub label: String,
     /// Where the label is drawn.
     pub label_rect: Rect,
+    /// The content area of the window it's in (empty for things outside
+    /// windows, like tray icons).
+    pub window: Rect,
+    /// The app it belongs to (WM_CLASS), for stats.
+    pub app: String,
 }
 
 impl Target {
@@ -76,7 +81,6 @@ pub struct Hints {
 pub struct Setup {
     pub alphabet: Vec<char>,
     pub style: LabelStyle,
-    pub window: Rect,
     pub hide_until_typed: bool,
     pub forced: Option<ClickKind>,
     pub start_in_search: bool,
@@ -106,7 +110,7 @@ impl Hints {
                 t.label_rect = Rect::new(t.rect.cx() - w / 2, t.rect.cy() - h / 2, w, h);
             }
         } else {
-            place_labels(fonts, &mut targets, &s.style, s.window, s.bounds);
+            place_labels(fonts, &mut targets, &s.style, s.bounds);
         }
         let hint_size = (s.style.size * 0.95).round();
         Hints {
@@ -508,13 +512,7 @@ fn split(area: Rect, cols: i32, rows: i32) -> Vec<Rect> {
 /// targets (its own included) and labels wins. So an icon on the bottom row of a window
 /// or in a bar at the bottom of the screen gets its label above, and one in
 /// a column of checkboxes gets it to the side.
-fn place_labels(
-    fonts: &mut Fonts,
-    targets: &mut [Target],
-    style: &LabelStyle,
-    window: Rect,
-    bounds: Rect,
-) {
+fn place_labels(fonts: &mut Fonts, targets: &mut [Target], style: &LabelStyle, bounds: Rect) {
     const GAP: i32 = 1;
     // What matters is the middle of each target, where its icon or text is;
     // covering a button's padding or edge is fine.
@@ -527,10 +525,23 @@ fn place_labels(
         })
         .collect();
     let bar = menu_bar_items(targets);
+    let top_row = top_row_items(targets, &bar);
+    let mut windows: Vec<Rect> = Vec::new();
+    for t in targets.iter() {
+        if !t.window.is_empty() && !windows.contains(&t.window) {
+            windows.push(t.window);
+        }
+    }
     let mut placed: Vec<Rect> = Vec::with_capacity(targets.len());
     for (i, t) in targets.iter_mut().enumerate() {
         let (w, h) = scene::label_size(fonts, &t.label, style);
         let r = t.rect;
+        let window = t.window;
+        // Windows tiled next to this one: a label shouldn't hang over them,
+        // or it looks like theirs. (A dialog over its main window overlaps
+        // it, and isn't counted.)
+        let beside: Vec<Rect> =
+            windows.iter().copied().filter(|w| w.intersect(&window).is_none()).collect();
         let inside = window.intersect(&r).is_some_and(|i| i.area() * 2 >= r.area());
         // Radio buttons and check boxes always get their label on the left,
         // even when that's just outside a dialog's edge.
@@ -546,7 +557,7 @@ fn place_labels(
         let below_start = (r.x, r.bottom() + GAP);
         // The menu and toolbar rows at the top of a window: labels go below,
         // so they don't hide what's in the row (or poke into the title bar).
-        let near_top = r.y - area.y < 4 * h;
+        let near_top = top_row[i] && r.y - area.y < 4 * h;
         // Text found in a picture may be a radio button or check box right
         // by a dialog's edge, so like those it may hang its label just
         // outside the window's side.
@@ -581,11 +592,16 @@ fn place_labels(
             vec![(r.x - w / 3, r.y - h / 3)]
         }; // How bad a spot is: pixels of other targets and labels it covers,
         // and a lot more if it leaves the area.
-        // Spots that poke out sideways (a word at the window's left edge)
-        // slide back in rather than being ruled out.
+        // Spots that poke out (a word at the window's left edge, or in its
+        // first line) slide back in rather than being ruled out.
         let spots: Vec<(i32, i32)> = spots
             .into_iter()
-            .map(|(x, y)| (x.clamp(area.x, (area.right() - w).max(area.x)), y))
+            .map(|(x, y)| {
+                (
+                    x.clamp(area.x, (area.right() - w).max(area.x)),
+                    y.clamp(area.y, (area.bottom() - h).max(area.y)),
+                )
+            })
             .collect();
         let cost = |(x, y): (i32, i32)| -> i64 {
             let c = Rect::new(x, y, w, h);
@@ -603,6 +619,11 @@ fn place_labels(
             for p in &placed {
                 if let Some(hit) = c.intersect(p) {
                     cost += hit.area() * 8;
+                }
+            }
+            for o in &beside {
+                if let Some(hit) = c.intersect(o) {
+                    cost += hit.area() * 4;
                 }
             }
             cost
@@ -646,6 +667,39 @@ fn place_labels(
     }
 }
 
+/// Which targets are in the top rows of their window: nothing else that's
+/// clickable sits above them, apart from the menu bar. That's the menu bar
+/// itself and a toolbar under it, not the second row of a form.
+///
+/// Text found in a picture with another line of text right under it is
+/// the start of a block of text (a terminal, say), not a menu bar: a label
+/// below it would cover the next line.
+fn top_row_items(targets: &[Target], bar: &[bool]) -> Vec<bool> {
+    let side_by_side = |a: &Rect, b: &Rect| a.x < b.right() && a.right() > b.x;
+    targets
+        .iter()
+        .map(|t| {
+            let r = &t.rect;
+            let above = targets.iter().enumerate().any(|(j, o)| {
+                !bar[j]
+                    && o.window == t.window
+                    && o.rect.bottom() <= r.y + 2
+                    && side_by_side(&o.rect, r)
+            });
+            let next_line = t.role == 0
+                && targets.iter().any(|o| {
+                    o.role == 0
+                        && o.window == t.window
+                        && (-2..=r.h / 3).contains(&(o.rect.y - r.bottom()))
+                        && o.rect.h * 3 >= r.h * 2
+                        && o.rect.h * 2 <= r.h * 3
+                        && side_by_side(&o.rect, r)
+                });
+            !above && !next_line
+        })
+        .collect()
+}
+
 /// Which targets are the entries of a menu bar: menus sitting side by side
 /// in a row (pop-up menus run top to bottom instead).
 fn menu_bar_items(targets: &[Target]) -> Vec<bool> {
@@ -658,6 +712,7 @@ fn menu_bar_items(targets: &[Target]) -> Vec<bool> {
                 && targets.iter().enumerate().any(|(j, o)| {
                     j != i
                         && is_menu(o)
+                        && o.window == t.window
                         && (o.rect.cy() - t.rect.cy()).abs() <= 4
                         && (o.rect.x >= t.rect.right() || o.rect.right() <= t.rect.x)
                 })
@@ -665,32 +720,72 @@ fn menu_bar_items(targets: &[Target]) -> Vec<bool> {
         .collect()
 }
 
-/// Orders targets for reading and gives them labels (fresh or remembered).
+/// Orders targets and gives them labels (fresh or remembered).
+///
+/// Each screen's targets get labels made of that screen's keys: `screen[i]`
+/// is target i's screen and `keys[s]` the keys of screen s. On a screen,
+/// the focused window's targets come first (so they get the most
+/// comfortable labels), then the other windows' in reading order, each
+/// window's own targets in reading order too.
+///
+/// With stable labels, `stable` holds the store and each screen's name.
 pub fn label_targets(
     targets: &mut Vec<Target>,
-    alphabet: &[char],
-    stable: Option<(&mut labels::Store, &str)>,
-    window: Rect,
+    screen: &[usize],
+    keys: &[Vec<char>],
+    focused: Rect,
+    mut stable: Option<(&mut labels::Store, &[String])>,
 ) -> Vec<String> {
-    let order = labels::reading_order(&targets.iter().map(|t| t.rect).collect::<Vec<_>>());
+    let mut order: Vec<usize> = Vec::with_capacity(targets.len());
+    let mut out: Vec<String> = Vec::with_capacity(targets.len());
+    for (s, alphabet) in keys.iter().enumerate() {
+        let mine: Vec<usize> = (0..targets.len()).filter(|&i| screen[i] == s).collect();
+        if mine.is_empty() {
+            continue;
+        }
+        // Windows: the focused one, then the rest top to bottom, left to
+        // right; things outside any window (tray icons) last.
+        let mut windows: Vec<Rect> = Vec::new();
+        for &i in &mine {
+            if !windows.contains(&targets[i].window) {
+                windows.push(targets[i].window);
+            }
+        }
+        let rank: Vec<usize> = labels::reading_order(&windows);
+        windows = rank.iter().map(|&k| windows[k]).collect();
+        windows.sort_by_key(|w| (w.is_empty(), *w != focused));
+        let start = order.len();
+        for w in &windows {
+            let inside: Vec<usize> =
+                mine.iter().copied().filter(|&i| targets[i].window == *w).collect();
+            let rects: Vec<Rect> = inside.iter().map(|&i| targets[i].rect).collect();
+            order.extend(labels::reading_order(&rects).into_iter().map(|k| inside[k]));
+        }
+        let here = &order[start..];
+        let codes = match stable.as_mut() {
+            Some((store, names)) => {
+                let mut seen: std::collections::HashMap<(String, u32, String), usize> =
+                    Default::default();
+                let ids: Vec<labels::Identity> = here
+                    .iter()
+                    .map(|&i| {
+                        let t = &targets[i];
+                        let n = seen.entry((t.app.clone(), t.role, t.name.clone())).or_insert(0);
+                        let id = labels::Identity::new(t.role, &t.name, t.rect, t.window, *n);
+                        *n += 1;
+                        labels::Identity(format!("{}|{}", t.app, id.0))
+                    })
+                    .collect();
+                let name = names.get(s).map(String::as_str).unwrap_or("screen");
+                store.assign(&format!("screen:{name}"), &ids, alphabet)
+            }
+            None => labels::codes(here.len(), alphabet, 1),
+        };
+        out.extend(codes);
+    }
     let mut sorted: Vec<Target> = order.iter().map(|&i| targets[i].clone()).collect();
     std::mem::swap(targets, &mut sorted);
-    match stable {
-        Some((store, app)) => {
-            let mut seen: std::collections::HashMap<(u32, String), usize> = Default::default();
-            let ids: Vec<labels::Identity> = targets
-                .iter()
-                .map(|t| {
-                    let n = seen.entry((t.role, t.name.clone())).or_insert(0);
-                    let id = labels::Identity::new(t.role, &t.name, t.rect, window, *n);
-                    *n += 1;
-                    id
-                })
-                .collect();
-            store.assign(app, &ids, alphabet)
-        }
-        None => labels::codes(targets.len(), alphabet, 1),
-    }
+    out
 }
 
 #[cfg(test)]
@@ -705,6 +800,8 @@ mod tests {
             role: role::PUSH_BUTTON,
             label: String::new(),
             label_rect: Rect::default(),
+            window: Rect::new(0, 0, 800, 600),
+            app: "app".into(),
         }
     }
 
@@ -724,11 +821,17 @@ mod tests {
             })
             .collect();
         let alphabet: Vec<char> = "asdf".chars().collect();
-        let labels = label_targets(&mut ts, &alphabet, None, Rect::new(0, 0, 800, 600));
+        let screen = vec![0; ts.len()];
+        let labels = label_targets(
+            &mut ts,
+            &screen,
+            std::slice::from_ref(&alphabet),
+            Rect::new(0, 0, 800, 600),
+            None,
+        );
         let setup = Setup {
             alphabet,
             style: LabelStyle { theme: Theme::Dark, size: 13.0 },
-            window: Rect::new(0, 0, 800, 600),
             hide_until_typed: false,
             forced: None,
             start_in_search: false,
@@ -739,6 +842,89 @@ mod tests {
         Hints::new(&mut fonts, ts, labels, setup)
     }
 
+    #[test]
+    fn each_screen_gets_its_own_keys() {
+        // Two windows side by side on the left screen (the right one has
+        // focus), one window on the right screen.
+        let left_a = Rect::new(0, 0, 400, 600);
+        let left_b = Rect::new(400, 0, 400, 600);
+        let right = Rect::new(800, 0, 800, 600);
+        let mut ts: Vec<Target> = Vec::new();
+        for (w, n) in [(left_a, 3), (left_b, 3), (right, 5)] {
+            for i in 0..n {
+                let mut t = target(w.x + 10 + 70 * i, 10, &format!("{} {i}", w.x));
+                t.window = w;
+                ts.push(t);
+            }
+        }
+        let screen: Vec<usize> = ts.iter().map(|t| usize::from(t.window == right)).collect();
+        let keys = vec!["asdf".chars().collect::<Vec<_>>(), "jkl".chars().collect()];
+        let labels = label_targets(&mut ts, &screen, &keys, left_b, None);
+        for (t, l) in ts.iter().zip(&labels) {
+            let mine = if t.window == right { "jkl" } else { "asdf" };
+            assert!(l.chars().all(|c| mine.contains(c)), "{l} on {:?}", t.window);
+        }
+        // Right screen: 5 targets, 3 keys, so two letters; left: 6
+        // targets, 4 keys, two letters too.
+        assert!(labels.iter().all(|l| l.len() == 2), "{labels:?}");
+        // The focused window comes first on its screen.
+        assert_eq!(ts[0].window, left_b);
+        assert_eq!(labels[0], "aa");
+        // No label starts another.
+        for a in &labels {
+            for b in &labels {
+                assert!(a == b || !b.starts_with(a.as_str()));
+            }
+        }
+    }
+
+    #[test]
+    fn terminal_labels_stay_in_their_tile() {
+        // A terminal tiled to the right of another window; its first line
+        // starts a pixel below the window's top.
+        let left = Rect::new(2, 20, 346, 657);
+        let term = Rect::new(353, 21, 344, 655);
+        let words = [(352, 22, 38, 17), (393, 22, 44, 17), (353, 39, 20, 17), (376, 39, 37, 17)];
+        let mut ts: Vec<Target> = words
+            .iter()
+            .zip(["f", "g", "q", "w"])
+            .map(|(&(x, y, w, h), l)| Target {
+                rect: Rect::new(x, y, w, h),
+                label: l.into(),
+                window: term,
+                ..Default::default()
+            })
+            .collect();
+        let mut other = with_role(Rect::new(138, 32, 210, 32), role::COMBO_BOX);
+        other.window = left;
+        ts.insert(0, other);
+        let style = LabelStyle { theme: Theme::Dark, size: 13.0 };
+        place_labels(&mut Fonts::new(), &mut ts, &style, Rect::new(0, 0, 1400, 700));
+        for t in &ts[1..] {
+            assert!(t.label_rect.y >= term.y, "in the title bar: {:?}", t.label_rect);
+            assert!(t.label_rect.intersect(&left).is_none(), "over the next window: {t:?}");
+        }
+    }
+
+    #[test]
+    fn a_drop_down_arrow_in_a_form_gets_its_label_beside_it() {
+        // A form: a drop-down, then a drop-down you can type into (its arrow
+        // is a target of its own), then a text field.
+        let window = Rect::new(440, 240, 520, 400);
+        let mut ts = [
+            with_role(Rect::new(576, 270, 250, 34), role::COMBO_BOX),
+            with_role(Rect::new(576, 312, 214, 34), role::TEXT),
+            with_role(Rect::new(790, 312, 36, 34), role::COMBO_BOX),
+            with_role(Rect::new(576, 354, 250, 34), role::TEXT),
+        ];
+        place(&mut ts, window, Rect::new(0, 0, 1400, 900));
+        let arrow = &ts[2];
+        assert!(arrow.label_rect.x >= arrow.rect.right(), "right of it: {:?}", arrow.label_rect);
+        for t in &ts {
+            assert!(arrow.label_rect.intersect(&t.rect).is_none(), "covers {:?}", t.rect);
+        }
+    }
+
     fn icon(x: i32, y: i32) -> Target {
         Target {
             rect: Rect::new(x, y, 24, 24),
@@ -746,12 +932,16 @@ mod tests {
             role: role::PUSH_BUTTON,
             label: "as".into(),
             label_rect: Rect::default(),
+            ..Default::default()
         }
     }
 
     fn place(ts: &mut [Target], window: Rect, screen: Rect) {
         let style = LabelStyle { theme: Theme::Dark, size: 13.0 };
-        place_labels(&mut Fonts::new(), ts, &style, window, screen);
+        for t in ts.iter_mut() {
+            t.window = window;
+        }
+        place_labels(&mut Fonts::new(), ts, &style, screen);
     }
 
     #[test]
@@ -803,6 +993,7 @@ mod tests {
             role: 0,
             label: label.into(),
             label_rect: Rect::default(),
+            ..Default::default()
         };
         let mut ts = [word(24, "a"), word(42, "s")];
         place(&mut ts, window, Rect::new(0, 0, 800, 640));
@@ -820,6 +1011,7 @@ mod tests {
             role,
             label: "as".into(),
             label_rect: Rect::default(),
+            ..Default::default()
         }
     }
 

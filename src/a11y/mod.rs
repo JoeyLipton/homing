@@ -138,6 +138,9 @@ pub struct WindowInfo {
     pub title: String,
     /// Where the client window's content is on screen.
     pub rect: Rect,
+    /// Whether it has the keyboard. An app marks its focused window
+    /// "active", which helps tell its windows apart.
+    pub focused: bool,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -374,7 +377,7 @@ impl A11y {
                 score += 3;
             }
             if st.has(state::ACTIVE) {
-                score += 4;
+                score += if win.focused { 4 } else { -3 };
             }
             if st.has(state::SHOWING) {
                 score += 1;
@@ -387,6 +390,10 @@ impl A11y {
                 && (e.h - win.rect.h).abs() <= 4
             {
                 score += 2;
+                // In the same place too (GTK 4 doesn't know where it is).
+                if (e.x - win.rect.x).abs() <= 4 && (e.y - win.rect.y).abs() <= 4 {
+                    score += 3;
+                }
             }
             if best.as_ref().is_none_or(|(s, _)| score > *s) {
                 best = Some((score, f));

@@ -16,6 +16,7 @@ mod labels;
 mod notify;
 mod overview;
 mod scene;
+mod screens;
 mod scroll;
 mod setup;
 mod sound;
@@ -181,7 +182,7 @@ fn dump(json: bool) -> ExitCode {
         eprintln!("homing: the focused window isn't on screen");
         return ExitCode::FAILURE;
     };
-    let info = a11y::WindowInfo { pid: xc.pid(win), title: xc.title(win), rect };
+    let info = a11y::WindowInfo { pid: xc.pid(win), title: xc.title(win), rect, focused: true };
     let start = Instant::now();
     let result = a11y::bus_address(xc.at_spi_bus()).and_then(|a| a11y::A11y::connect(&a)).and_then(
         |mut a| {

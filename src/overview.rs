@@ -232,6 +232,7 @@ impl Overview {
                 role: 0,
                 label: String::new(),
                 label_rect: rect,
+                ..Default::default()
             })
             .collect();
         // Labels in card order (workspace order), not reading order.
@@ -239,7 +240,6 @@ impl Overview {
         let setup = Setup {
             alphabet,
             style,
-            window: monitor,
             hide_until_typed: false,
             forced: None,
             start_in_search: false,

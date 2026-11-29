@@ -21,6 +21,7 @@ use crate::labels;
 use crate::notify;
 use crate::overview::{self, Overview, Pick, Thumbs, Win};
 use crate::scene::LabelStyle;
+use crate::screens;
 use crate::scroll::{ScrollMode, Step};
 use crate::setup;
 use crate::sound::{Player, Sound};
@@ -796,8 +797,12 @@ impl App {
     /// things.
     fn a11y_found(&mut self, focus: &Focus) -> Option<a11y::Found> {
         let win = focus.win?;
-        let info =
-            a11y::WindowInfo { pid: self.xc.pid(win), title: self.xc.title(win), rect: focus.rect };
+        let info = a11y::WindowInfo {
+            pid: self.xc.pid(win),
+            title: self.xc.title(win),
+            rect: focus.rect,
+            focused: self.xc.active_window() == Some(win),
+        };
         for attempt in 0..2 {
             let a = self.a11y()?;
             let result = a.find_frame(&info).and_then(|f| match f {
@@ -842,8 +847,12 @@ impl App {
             return;
         }
         let Some(win) = focus.win else { return };
-        let info =
-            a11y::WindowInfo { pid: self.xc.pid(win), title: self.xc.title(win), rect: focus.rect };
+        let info = a11y::WindowInfo {
+            pid: self.xc.pid(win),
+            title: self.xc.title(win),
+            rect: focus.rect,
+            focused: true,
+        };
         if let Some(a) = self.a11y()
             && let Ok(Some(frame)) = a.find_frame(&info)
         {
@@ -851,8 +860,8 @@ impl App {
         }
     }
 
-    /// Clickable things in the focused window, from the app itself.
-    /// None when the window's app isn't on the accessibility bus at all.
+    /// Clickable things in a window, from the app itself. None when the
+    /// window's app isn't on the accessibility bus at all.
     fn a11y_targets(&mut self, focus: &Focus) -> Option<Vec<Target>> {
         let found = self.a11y_found(focus)?;
         Some(
@@ -863,11 +872,64 @@ impl App {
                     rect: e.rect,
                     name: e.name,
                     role: e.role,
-                    label: String::new(),
-                    label_rect: Rect::default(),
+                    window: focus.rect,
+                    app: focus.class.clone(),
+                    ..Default::default()
                 })
                 .collect(),
         )
+    }
+
+    /// The windows click mode labels, from the bottom of the stack to the
+    /// top: with i3, every window on screen, on every monitor; otherwise
+    /// just the focused one. Each comes with its whole frame, title bar
+    /// and all, for working out what covers what.
+    fn views(&self, focus: &Focus) -> Vec<(Focus, Rect)> {
+        let shown = i3::I3::find(self.xc.i3_socket()).and_then(|i3| i3.showing().ok());
+        let mut out: Vec<(Focus, Rect)> = shown
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|s| {
+                let rect = self.xc.window_rect(s.xid)?;
+                let class = self.xc.wm_class(s.xid).map(|(_, c)| c).unwrap_or_default();
+                Some((Focus { win: Some(s.xid), class, rect }, s.rect))
+            })
+            .collect();
+        if focus.win.is_some() && !out.iter().any(|(v, _)| v.win == focus.win) {
+            out.push((focus.clone(), focus.rect));
+        }
+        out
+    }
+
+    /// Which screen each target is on, the keys each screen's labels use,
+    /// and each screen's name. New screens get their keys here, and
+    /// they're saved.
+    fn screen_keys(&mut self, targets: &[Target]) -> (Vec<usize>, Vec<Vec<char>>, Vec<String>) {
+        let alphabet: Vec<char> = self.cfg.labels.characters.chars().collect();
+        let names: Vec<String> = self.monitors.iter().map(|m| m.id.clone()).collect();
+        let keymap = &self.keymap;
+        let column = |c: char| {
+            keymap
+                .keycode(c as u32)
+                .and_then(screens::keycode_column)
+                .unwrap_or_else(|| screens::qwerty_column(c))
+        };
+        let (keys, remember) = screens::keys_for(&names, &alphabet, &column, &self.cfg.screens);
+        if let Some(r) = remember {
+            self.cfg.screens = r;
+            self.config_changed();
+        }
+        let screen = targets
+            .iter()
+            .map(|t| {
+                let (x, y) = t.click_point();
+                x11::monitor_index(&self.monitors, x, y).unwrap_or(0)
+            })
+            .collect();
+        if keys.is_empty() {
+            return (screen, vec![alphabet], vec![String::new()]);
+        }
+        (screen, keys, names)
     }
 
     /// The focused app could share its buttons but doesn't: it was opened
@@ -941,27 +1003,49 @@ impl App {
             );
             return;
         }
-        let shared = self.a11y_targets(&focus);
-        if shared.is_none() {
-            self.suggest_restart(&focus);
+        let views: Vec<(Focus, Rect)> = self
+            .views(&focus)
+            .into_iter()
+            .filter(|(v, _)| v.class.is_empty() || !self.cfg.ignores(&v.class))
+            .collect();
+        if std::env::var_os("HOMING_DEBUG").is_some() {
+            for (v, frame) in &views {
+                eprintln!("homing: window {} at {:?} in {:?}", v.class, v.rect, frame);
+            }
         }
-        let mut targets = shared.unwrap_or_default();
-        let look = match self.cfg.click.image_detection {
-            ImageDetection::Always => true,
-            ImageDetection::Auto => targets.is_empty(),
-            ImageDetection::Never => false,
-        };
-        if look {
-            let found = self.image_targets(&focus, &targets);
+        let mut targets: Vec<Target> = Vec::new();
+        let mut look: Vec<&Focus> = Vec::new();
+        for (v, _) in &views {
+            let shared = self.a11y_targets(v);
+            if shared.is_none() && v.win == focus.win {
+                self.suggest_restart(&focus);
+            }
+            let found = shared.unwrap_or_default();
+            let wanted = match self.cfg.click.image_detection {
+                ImageDetection::Always => true,
+                ImageDetection::Auto => found.is_empty(),
+                ImageDetection::Never => false,
+            };
+            if wanted {
+                look.push(v);
+            }
             targets.extend(found);
         }
+        let seen = self.image_targets(&look, &targets);
+        targets.extend(seen);
+        // Leave out what's hidden under a window higher up the stack.
+        targets.retain(|t| {
+            let (x, y) = t.click_point();
+            let Some(k) = views.iter().position(|(v, _)| v.rect == t.window) else { return true };
+            !views[k + 1..].iter().any(|(_, frame)| frame.contains_point(x, y))
+        });
         let in_window = !targets.is_empty();
         if self.cfg.click.tray_icons {
             targets.extend(self.tray_targets());
         }
         if !in_window {
-            // Nothing found in the window itself: the grid can still click
-            // anywhere in it.
+            // Nothing found in any window: the grid can still click
+            // anywhere in the focused one.
             if chain {
                 let _ = self.xc.conn.ungrab_keyboard(x11rb::CURRENT_TIME);
                 return;
@@ -969,13 +1053,12 @@ impl App {
             self.start_grid(Some(focus), forced);
             return;
         }
-        let alphabet: Vec<char> = self.cfg.labels.characters.chars().collect();
-        let stable = self.cfg.labels.stable.then_some((&mut self.store, focus.class.as_str()));
-        let labels = hints::label_targets(&mut targets, &alphabet, stable, focus.rect);
+        let (screen, keys, names) = self.screen_keys(&targets);
+        let stable = self.cfg.labels.stable.then_some((&mut self.store, names.as_slice()));
+        let labels = hints::label_targets(&mut targets, &screen, &keys, focus.rect, stable);
         let setup = Setup {
-            alphabet,
+            alphabet: self.cfg.labels.characters.chars().collect(),
             style: self.label_style(),
-            window: focus.rect,
             hide_until_typed: self.cfg.labels.hide_until_typed,
             forced,
             start_in_search: search,
@@ -1005,45 +1088,61 @@ impl App {
         })
     }
 
-    /// Things that look clickable in a picture of the window, minus what
-    /// the app already told us about.
-    fn image_targets(&mut self, focus: &Focus, known: &[Target]) -> Vec<Target> {
-        let Some((data, w, h)) = self.xc.capture(focus.rect) else { return Vec::new() };
+    /// Things that look clickable in pictures of `windows`, minus what
+    /// the apps already told us about. The pictures are taken one after
+    /// another and looked at side by side.
+    fn image_targets(&mut self, windows: &[&Focus], known: &[Target]) -> Vec<Target> {
+        let shots: Vec<(&Focus, Vec<u8>, usize, usize)> = windows
+            .iter()
+            .filter_map(|v| self.xc.capture(v.rect).map(|(data, w, h)| (*v, data, w, h)))
+            .collect();
         let start = Instant::now();
-        let img = vision::Gray::from_bgrx(w, h, &data, self.xc.image_lsb_first);
-        let boxes = vision::detect(&img, &vision::Params { scale: self.scale });
-        if std::env::var_os("HOMING_DEBUG").is_some() {
+        let params = vision::Params { scale: self.scale };
+        let lsb = self.xc.image_lsb_first;
+        let found: Vec<Vec<Rect>> = std::thread::scope(|scope| {
+            let jobs: Vec<_> = shots
+                .iter()
+                .map(|(_, data, w, h)| {
+                    let params = &params;
+                    scope.spawn(move || {
+                        vision::detect(&vision::Gray::from_bgrx(*w, *h, data, lsb), params)
+                    })
+                })
+                .collect();
+            jobs.into_iter().map(|j| j.join().unwrap_or_default()).collect()
+        });
+        let debug = std::env::var_os("HOMING_DEBUG").is_some();
+        if debug {
+            let n: usize = found.iter().map(Vec::len).sum();
             eprintln!(
-                "homing: {} things found in the picture in {:?}",
-                boxes.len(),
+                "homing: {n} things found in {} pictures in {:?}",
+                shots.len(),
                 start.elapsed()
             );
-            for b in &boxes {
-                eprintln!(
-                    "homing:   {},{} {}x{}",
-                    b.x + focus.rect.x,
-                    b.y + focus.rect.y,
-                    b.w,
-                    b.h
-                );
+        }
+        let mut out = Vec::new();
+        for ((v, ..), boxes) in shots.iter().zip(found) {
+            for b in boxes {
+                let b = b.offset(v.rect.x, v.rect.y);
+                if debug {
+                    eprintln!("homing:   {},{} {}x{}", b.x, b.y, b.w, b.h);
+                }
+                let known_here = known.iter().any(|t| {
+                    t.rect
+                        .intersect(&b)
+                        .is_some_and(|i| i.area() * 2 >= b.area().min(t.rect.area()))
+                });
+                if !known_here {
+                    out.push(Target {
+                        rect: b,
+                        window: v.rect,
+                        app: v.class.clone(),
+                        ..Default::default()
+                    });
+                }
             }
         }
-        boxes
-            .into_iter()
-            .map(|b| b.offset(focus.rect.x, focus.rect.y))
-            .filter(|b| {
-                !known.iter().any(|t| {
-                    t.rect.intersect(b).is_some_and(|i| i.area() * 2 >= b.area().min(t.rect.area()))
-                })
-            })
-            .map(|rect| Target {
-                rect,
-                name: String::new(),
-                role: 0,
-                label: String::new(),
-                label_rect: Rect::default(),
-            })
-            .collect()
+        out
     }
 
     fn tray_targets(&self) -> Vec<Target> {
@@ -1054,8 +1153,7 @@ impl App {
                 rect,
                 name: "tray icon".into(),
                 role: a11y::roles::role::PUSH_BUTTON,
-                label: String::new(),
-                label_rect: Rect::default(),
+                ..Default::default()
             })
             .collect()
     }
@@ -1097,13 +1195,7 @@ impl App {
         let fine = cells.first().is_some_and(|c| c.w < (60.0 * self.scale) as i32);
         let targets: Vec<Target> = cells
             .into_iter()
-            .map(|rect| Target {
-                rect,
-                name: String::new(),
-                role: 0,
-                label: String::new(),
-                label_rect: Rect::default(),
-            })
+            .map(|rect| Target { rect, window: focus.rect, ..Default::default() })
             .collect();
         let labels = crate::labels::codes(targets.len(), &alphabet, 1);
         let mut style = self.label_style();
@@ -1113,7 +1205,6 @@ impl App {
         let setup = Setup {
             alphabet,
             style,
-            window: focus.rect,
             hide_until_typed: false,
             forced,
             start_in_search: false,
@@ -1132,7 +1223,7 @@ impl App {
         if let Some(c) = *cell {
             if matches!(key.keysym, sym::RETURN | sym::KP_ENTER) {
                 let kind = hints.kind_for(&key);
-                self.click_point(c.cx(), c.cy(), kind, false, false);
+                self.click_point(c.cx(), c.cy(), kind, false, false, None);
                 return;
             }
             if key.keysym == sym::BACKSPACE && hints.typed().is_empty() {
@@ -1151,7 +1242,7 @@ impl App {
             Outcome::Click(i, kind) => {
                 let rect = hints.targets[i].rect;
                 if cell.is_some() {
-                    self.click_point(rect.cx(), rect.cy(), kind, false, false);
+                    self.click_point(rect.cx(), rect.cy(), kind, false, false, None);
                     return;
                 }
                 let Mode::Grid { focus, forced, .. } = &self.mode else { return };
@@ -1707,12 +1798,24 @@ impl App {
         let Some(t) = hints.targets.get(i).cloned() else { return };
         let chain = *chain || self.cfg.click.chain;
         let (x, y) = t.click_point();
-        self.click_point(x, y, kind, t.is_text_input(), chain);
+        self.click_point(x, y, kind, t.is_text_input(), chain, Some(t.app));
     }
 
-    /// Leaves the mode and clicks at (x, y).
-    fn click_point(&mut self, x: i32, y: i32, kind: ClickKind, text_input: bool, chain: bool) {
-        let class = self.mode.focus().map(|f| f.class.clone()).unwrap_or_default();
+    /// Leaves the mode and clicks at (x, y), in `app` (the focused one if
+    /// not given).
+    fn click_point(
+        &mut self,
+        x: i32,
+        y: i32,
+        kind: ClickKind,
+        text_input: bool,
+        chain: bool,
+        app: Option<String>,
+    ) {
+        let class = app
+            .filter(|a| !a.is_empty())
+            .or_else(|| self.mode.focus().map(|f| f.class.clone()))
+            .unwrap_or_default();
         self.leave_mode();
         if self.cfg.stats {
             self.stats.record(stats::Event::Click, &class);
@@ -1886,7 +1989,7 @@ mod tests {
     use super::*;
 
     fn monitor(x: i16, y: i16, w: u16, h: u16) -> Monitor {
-        Monitor { name: String::new(), x, y, w, h, primary: false }
+        Monitor { name: String::new(), id: String::new(), x, y, w, h, primary: false }
     }
 
     #[test]

@@ -97,6 +97,23 @@ impl I3 {
         Ok(parse_tree(&tree, &visible))
     }
 
+    /// The windows you can see right now, on every monitor, from the
+    /// bottom of the stack to the top.
+    pub fn showing(&self) -> std::io::Result<Vec<Shown>> {
+        let tree = self.request(GET_TREE, "")?;
+        let workspaces = self.request(GET_WORKSPACES, "")?;
+        let visible: Vec<String> = workspaces
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter(|w| w["visible"].as_bool() == Some(true))
+                    .filter_map(|w| w["name"].as_str().map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default();
+        Ok(on_screen(&tree, &visible))
+    }
+
     /// The name of the focused workspace, for "bring this window here".
     pub fn focused_workspace(&self) -> Option<String> {
         let v = self.request(GET_WORKSPACES, "").ok()?;
@@ -155,6 +172,120 @@ fn walk(node: &Value, ws: Option<(&str, i64)>, visible: &[String], out: &mut Vec
     }
 }
 
+/// A window that's on screen.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Shown {
+    /// The X window.
+    pub xid: u32,
+    /// Its whole frame, title bar and border included.
+    pub rect: Rect,
+}
+
+/// The windows on screen in a GET_TREE reply, bottom of the stack first:
+/// each visible workspace's tiled windows (only the front one of tabs and
+/// stacks), then its floating windows, the most recently focused last. A
+/// fullscreen window hides everything else on its workspace (or on every
+/// workspace, for global fullscreen).
+pub fn on_screen(tree: &Value, visible: &[String]) -> Vec<Shown> {
+    let mut global = None;
+    find_fullscreen(tree, 2, &mut global);
+    if let Some(node) = global {
+        let mut out = Vec::new();
+        front_windows(node, &mut out);
+        return out;
+    }
+    let mut workspaces = Vec::new();
+    find_workspaces(tree, visible, &mut workspaces);
+    let mut out = Vec::new();
+    for ws in workspaces {
+        let mut full = None;
+        find_fullscreen(ws, 1, &mut full);
+        if let Some(node) = full {
+            front_windows(node, &mut out);
+            continue;
+        }
+        for kid in ws["nodes"].as_array().into_iter().flatten() {
+            front_windows(kid, &mut out);
+        }
+        // Floating windows: i3 raises a floating window when it gets focus,
+        // so the focus order (most recent first) is the stacking order,
+        // upside down.
+        let focus: Vec<u64> = ws["focus"]
+            .as_array()
+            .map(|a| a.iter().filter_map(Value::as_u64).collect())
+            .unwrap_or_default();
+        let mut floating: Vec<&Value> =
+            ws["floating_nodes"].as_array().into_iter().flatten().collect();
+        floating.sort_by_key(|f| {
+            let rank = f["id"].as_u64().and_then(|id| focus.iter().position(|&x| x == id));
+            std::cmp::Reverse(rank.unwrap_or(usize::MAX))
+        });
+        for f in floating {
+            front_windows(f, &mut out);
+        }
+    }
+    out
+}
+
+fn find_workspaces<'a>(node: &'a Value, visible: &[String], out: &mut Vec<&'a Value>) {
+    if node["type"].as_str() == Some("workspace") {
+        let name = node["name"].as_str().unwrap_or_default();
+        if visible.iter().any(|v| v == name) {
+            out.push(node);
+        }
+        return;
+    }
+    for kid in node["nodes"].as_array().into_iter().flatten() {
+        find_workspaces(kid, visible, out);
+    }
+}
+
+fn find_fullscreen<'a>(node: &'a Value, mode: u64, found: &mut Option<&'a Value>) {
+    if found.is_some() {
+        return;
+    }
+    if node["fullscreen_mode"].as_u64() == Some(mode) && node["type"].as_str() != Some("workspace")
+    {
+        *found = Some(node);
+        return;
+    }
+    for key in ["nodes", "floating_nodes"] {
+        for kid in node[key].as_array().into_iter().flatten() {
+            find_fullscreen(kid, mode, found);
+        }
+    }
+}
+
+/// The windows you can see in a container: all children of a split, only
+/// the front child of tabs and stacks.
+fn front_windows(node: &Value, out: &mut Vec<Shown>) {
+    if let Some(xid) = node["window"].as_u64() {
+        let r = &node["rect"];
+        out.push(Shown {
+            xid: xid as u32,
+            rect: Rect::new(
+                r["x"].as_i64().unwrap_or(0) as i32,
+                r["y"].as_i64().unwrap_or(0) as i32,
+                r["width"].as_i64().unwrap_or(0) as i32,
+                r["height"].as_i64().unwrap_or(0) as i32,
+            ),
+        });
+        return;
+    }
+    let kids: Vec<&Value> = node["nodes"].as_array().into_iter().flatten().collect();
+    if matches!(node["layout"].as_str(), Some("tabbed" | "stacked")) {
+        let front = node["focus"].as_array().and_then(|f| f.first()).and_then(Value::as_u64);
+        let pick = kids.iter().find(|k| k["id"].as_u64() == front).or(kids.first());
+        if let Some(k) = pick {
+            front_windows(k, out);
+        }
+    } else {
+        for k in kids {
+            front_windows(k, out);
+        }
+    }
+}
+
 /// Quotes a workspace name for an i3 command.
 pub fn quote(s: &str) -> String {
     format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
@@ -191,6 +322,51 @@ mod tests {
         assert_eq!(ws[2].class, "Galculator");
         assert_eq!(ws[2].workspace, "2: web");
         assert_eq!(ws[1].con_id, 5);
+    }
+
+    fn win(id: u64, xid: u64, x: i64) -> String {
+        format!(r#"{{"id":{id},"window":{xid},"rect":{{"x":{x},"y":0,"width":100,"height":100}}}}"#)
+    }
+
+    #[test]
+    fn only_windows_on_screen() {
+        // Workspace 1 (visible): a split with a terminal and a tabbed
+        // container whose front tab is 32, plus two floating windows, 41
+        // focused more recently than 40. Workspace 2 is hidden.
+        let tree = format!(
+            r#"{{"type":"root","nodes":[{{"type":"output","name":"eDP-1","nodes":[
+              {{"type":"con","nodes":[
+                {{"type":"workspace","name":"1","focus":[41,3,40],"nodes":[
+                  {w1},
+                  {{"id":3,"layout":"tabbed","focus":[32,31],"nodes":[{w31},{w32}]}}],
+                 "floating_nodes":[{{"id":40,"nodes":[{w40}]}},{{"id":41,"nodes":[{w41}]}}]}},
+                {{"type":"workspace","name":"2","nodes":[{w2}]}}]}}]}}]}}"#,
+            w1 = win(1, 100, 0),
+            w31 = win(31, 310, 100),
+            w32 = win(32, 320, 100),
+            w40 = win(400, 400, 50),
+            w41 = win(410, 410, 60),
+            w2 = win(2, 200, 0),
+        );
+        let tree: Value = serde_json::from_str(&tree).unwrap();
+        let xids: Vec<u32> = on_screen(&tree, &["1".into()]).iter().map(|s| s.xid).collect();
+        assert_eq!(xids, [100, 320, 400, 410]);
+    }
+
+    #[test]
+    fn a_fullscreen_window_hides_the_rest_of_its_workspace() {
+        let tree = format!(
+            r#"{{"type":"root","nodes":[{{"type":"output","nodes":[{{"type":"con","nodes":[
+                {{"type":"workspace","name":"1","nodes":[{w1},
+                  {{"id":5,"window":500,"fullscreen_mode":1,"rect":{{"x":0,"y":0,"width":9,"height":9}}}}]}},
+                {{"type":"workspace","name":"3","nodes":[{w3}]}}]}}]}}]}}"#,
+            w1 = win(1, 100, 0),
+            w3 = win(3, 300, 0),
+        );
+        let tree: Value = serde_json::from_str(&tree).unwrap();
+        let xids: Vec<u32> =
+            on_screen(&tree, &["1".into(), "3".into()]).iter().map(|s| s.xid).collect();
+        assert_eq!(xids, [500, 300], "the other monitor's workspace still shows");
     }
 
     #[test]

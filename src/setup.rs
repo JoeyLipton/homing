@@ -399,6 +399,7 @@ pub struct WinReport {
 /// Checks every open window.
 pub fn report(xc: &Xc, bus: &mut A11y) -> Vec<WinReport> {
     let mut out: Vec<WinReport> = Vec::new();
+    let active = xc.active_window();
     for w in xc.clients() {
         let Some((_, class)) = xc.wm_class(w) else { continue };
         if class.eq_ignore_ascii_case("homing") {
@@ -408,7 +409,12 @@ pub fn report(xc: &Xc, bus: &mut A11y) -> Vec<WinReport> {
         // Windows on hidden workspaces are unmapped and show nothing, so
         // there's nothing to count for them.
         let visible = xc.window_rect(w);
-        let info = WindowInfo { pid, title: xc.title(w), rect: visible.unwrap_or_default() };
+        let info = WindowInfo {
+            pid,
+            title: xc.title(w),
+            rect: visible.unwrap_or_default(),
+            focused: active == Some(w),
+        };
         let found = bus.find_frame(&info).ok().flatten();
         let state = match found {
             None => WinState::NotOnBus,

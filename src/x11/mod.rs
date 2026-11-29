@@ -62,7 +62,10 @@ x11rb::atom_manager! {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Monitor {
+    /// The output (eDP-1, HDMI-1…), which changes with the port.
     pub name: String,
+    /// What the monitor calls itself ("LG HDR 4K"), the same on any port.
+    pub id: String,
     pub x: i16,
     pub y: i16,
     pub w: u16,
@@ -439,6 +442,13 @@ impl Xc {
     }
 
     pub fn monitors(&self) -> Vec<Monitor> {
+        // For tests: Xvfb has one monitor, so pretend, like i3's
+        // fake-outputs. NAME=WxH+X+Y, comma-separated.
+        if let Some(fake) =
+            std::env::var("HOMING_FAKE_MONITORS").ok().and_then(|v| fake_monitors(&v))
+        {
+            return fake;
+        }
         let Some(reply) =
             self.conn.randr_get_monitors(self.root, true).ok().and_then(|c| c.reply().ok())
         else {
@@ -453,12 +463,44 @@ impl Xc {
                 .and_then(|c| c.reply().ok())
                 .map(|r| String::from_utf8_lossy(&r.name).into_owned())
                 .unwrap_or_else(|| format!("monitor-{i}"));
-            out.push(Monitor { name, x: m.x, y: m.y, w: m.width, h: m.height, primary: m.primary });
+            let edid = m.outputs.first().and_then(|&o| self.edid(o)).unwrap_or_default();
+            let id = monitor_id(&name, &edid);
+            out.push(Monitor {
+                name,
+                id,
+                x: m.x,
+                y: m.y,
+                w: m.width,
+                h: m.height,
+                primary: m.primary,
+            });
         }
         if out.is_empty() {
             return self.root_monitor();
         }
-        distinct_monitors(out)
+        let mut out = distinct_monitors(out);
+        // Two of the same model: tell them apart by port.
+        for i in 0..out.len() {
+            if out.iter().filter(|m| m.id == out[i].id).count() > 1 {
+                out[i].id = format!("{} ({})", out[i].id, out[i].name);
+            }
+        }
+        out
+    }
+
+    /// The EDID block an output's monitor sent, if any.
+    fn edid(&self, output: u32) -> Option<Vec<u8>> {
+        let atom = self.conn.intern_atom(true, b"EDID").ok()?.reply().ok()?.atom;
+        if atom == 0 {
+            return None;
+        }
+        let r = self
+            .conn
+            .randr_get_output_property(output, atom, AtomEnum::ANY, 0, 64, false, false)
+            .ok()?
+            .reply()
+            .ok()?;
+        (r.data.len() >= 128).then_some(r.data)
     }
 
     /// No RandR monitors (e.g. some Xvfb setups): the root window is one display.
@@ -466,6 +508,7 @@ impl Xc {
         match self.conn.get_geometry(self.root).map(|c| c.reply()) {
             Ok(Ok(g)) => vec![Monitor {
                 name: "screen".into(),
+                id: "screen".into(),
                 x: 0,
                 y: 0,
                 w: g.width,
@@ -624,14 +667,73 @@ impl Xc {
 
 /// The monitor a point is on (or the closest one).
 pub fn monitor_at(monitors: &[Monitor], x: i32, y: i32) -> Option<&Monitor> {
-    monitors.iter().find(|m| m.rect().contains_point(x, y)).or_else(|| {
-        monitors.iter().min_by_key(|m| {
-            let r = m.rect();
+    monitor_index(monitors, x, y).map(|i| &monitors[i])
+}
+
+/// Which of `monitors` a point is on (or the closest one).
+pub fn monitor_index(monitors: &[Monitor], x: i32, y: i32) -> Option<usize> {
+    monitors.iter().position(|m| m.rect().contains_point(x, y)).or_else(|| {
+        (0..monitors.len()).min_by_key(|&i| {
+            let r = monitors[i].rect();
             let dx = (r.cx() - x).abs() as i64;
             let dy = (r.cy() - y).abs() as i64;
             dx * dx + dy * dy
         })
     })
+}
+
+fn fake_monitors(spec: &str) -> Option<Vec<Monitor>> {
+    let out: Vec<Monitor> = spec
+        .split(',')
+        .filter_map(|m| {
+            let (name, geo) = m.trim().split_once('=')?;
+            let (size, pos) = geo.split_once('+')?;
+            let (w, h) = size.split_once('x')?;
+            let (x, y) = pos.split_once('+')?;
+            Some(Monitor {
+                name: name.into(),
+                id: name.into(),
+                x: x.parse().ok()?,
+                y: y.parse().ok()?,
+                w: w.parse().ok()?,
+                h: h.parse().ok()?,
+                primary: false,
+            })
+        })
+        .collect();
+    (!out.is_empty()).then_some(out)
+}
+
+/// A name for a monitor that stays the same whichever port it's on: the
+/// built-in screen is "Built-in screen", others use the name in their EDID
+/// ("LG HDR 4K"), or the maker and model code, or else the port.
+fn monitor_id(output: &str, edid: &[u8]) -> String {
+    let built_in = ["eDP", "LVDS", "DSI"].iter().any(|p| output.starts_with(p));
+    if built_in {
+        return "Built-in screen".into();
+    }
+    if edid.len() < 128 || edid[..8] != [0, 255, 255, 255, 255, 255, 255, 0] {
+        return output.to_string();
+    }
+    // Display descriptors: 0xFC holds the monitor's name.
+    for d in edid[54..126].chunks(18) {
+        if d[..3] == [0, 0, 0] && d[3] == 0xfc {
+            let name: String = d[5..18]
+                .iter()
+                .take_while(|&&b| b != b'\n')
+                .map(|&b| b as char)
+                .filter(|c| c.is_ascii_graphic() || *c == ' ')
+                .collect();
+            let name = name.trim();
+            if !name.is_empty() {
+                return name.to_string();
+            }
+        }
+    }
+    let m = u16::from_be_bytes([edid[8], edid[9]]);
+    let letter = |shift: u16| (b'A' - 1 + ((m >> shift) & 31) as u8) as char;
+    let product = u16::from_le_bytes([edid[10], edid[11]]);
+    format!("{}{}{} {product:04X}", letter(10), letter(5), letter(0))
 }
 
 /// Drops monitors that lie entirely inside another one (mirrored outputs,
@@ -658,7 +760,23 @@ mod tests {
     use super::*;
 
     fn mon(name: &str, x: i16, y: i16, w: u16, h: u16, primary: bool) -> Monitor {
-        Monitor { name: name.into(), x, y, w, h, primary }
+        Monitor { name: name.into(), id: name.into(), x, y, w, h, primary }
+    }
+
+    #[test]
+    fn monitors_are_known_by_their_own_name() {
+        let mut edid = vec![0u8; 128];
+        edid[..8].copy_from_slice(&[0, 255, 255, 255, 255, 255, 255, 0]);
+        // "GSM" (LG), product 0x5B09.
+        edid[8..10].copy_from_slice(&0x1e6du16.to_be_bytes());
+        edid[10..12].copy_from_slice(&0x5b09u16.to_le_bytes());
+        assert_eq!(monitor_id("HDMI-1", &edid), "GSM 5B09");
+        let d = 72;
+        edid[d + 3] = 0xfc;
+        edid[d + 5..d + 15].copy_from_slice(b"LG HDR 4K\n");
+        assert_eq!(monitor_id("DP-2", &edid), "LG HDR 4K");
+        assert_eq!(monitor_id("eDP-1", &edid), "Built-in screen");
+        assert_eq!(monitor_id("screen", &[]), "screen");
     }
 
     #[test]
