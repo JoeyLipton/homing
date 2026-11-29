@@ -12,7 +12,7 @@
 use crate::a11y::{Rect, roles::role};
 use crate::labels;
 use crate::scene::{self, HintPart, Kind, LabelStyle, Sprite};
-use crate::ui::Fonts;
+use crate::ui::{Col, Fonts};
 use crate::x11::input::ClickKind;
 use crate::x11::keys::{ALT, CONTROL, Key, SHIFT, sym};
 
@@ -71,6 +71,7 @@ pub struct Hints {
     pub window: Rect,
     hide_until_typed: bool,
     hint_size: f32,
+    grid: bool,
 }
 
 pub struct Setup {
@@ -80,6 +81,10 @@ pub struct Setup {
     pub hide_until_typed: bool,
     pub forced: Option<ClickKind>,
     pub start_in_search: bool,
+    /// The targets are grid cells: outline them and centre their labels.
+    pub grid: bool,
+    /// Labels are kept inside this (the whole screen).
+    pub bounds: Rect,
 }
 
 impl Hints {
@@ -94,7 +99,14 @@ impl Hints {
         for (t, l) in targets.iter_mut().zip(labels) {
             t.label = l;
         }
-        place_labels(fonts, &mut targets, &s.style, s.window);
+        if s.grid {
+            for t in targets.iter_mut() {
+                let (w, h) = scene::label_size(fonts, &t.label, &s.style);
+                t.label_rect = Rect::new(t.rect.cx() - w / 2, t.rect.cy() - h / 2, w, h);
+            }
+        } else {
+            place_labels(fonts, &mut targets, &s.style, s.bounds);
+        }
         let hint_size = (s.style.size * 0.95).round();
         Hints {
             targets,
@@ -108,6 +120,7 @@ impl Hints {
             window: s.window,
             hide_until_typed: s.hide_until_typed,
             hint_size,
+            grid: s.grid,
         }
     }
 
@@ -158,6 +171,16 @@ impl Hints {
         } else {
             None
         }
+    }
+
+    /// What's been typed so far.
+    pub fn typed(&self) -> &str {
+        &self.typed
+    }
+
+    /// The click a key asks for (Shift: right, and so on).
+    pub fn kind_for(&self, k: &Key) -> ClickKind {
+        self.click_kind(k)
     }
 
     fn click_kind(&self, k: &Key) -> ClickKind {
@@ -304,7 +327,30 @@ impl Hints {
             out.push(self.hint_bar(fonts, parts));
             return out;
         }
-        if !(self.hide_until_typed && self.typed.is_empty()) {
+        if self.grid {
+            for t in self.targets.iter().filter(|t| t.label.starts_with(&self.typed)) {
+                // A dark line with a light one inside shows on any background.
+                out.push(Sprite {
+                    rect: t.rect,
+                    kind: Kind::Ring {
+                        color: Col(20, 20, 26, 110),
+                        width: 1.0,
+                        radius: 0.0,
+                        fill: Some(Col(10, 10, 16, 22)),
+                    },
+                });
+                out.push(Sprite {
+                    rect: Rect::new(t.rect.x + 1, t.rect.y + 1, t.rect.w - 2, t.rect.h - 2),
+                    kind: Kind::Ring {
+                        color: Col(255, 255, 255, 70),
+                        width: 1.0,
+                        radius: 0.0,
+                        fill: None,
+                    },
+                });
+            }
+        }
+        if !(self.hide_until_typed && self.typed.is_empty()) || self.grid {
             for t in self.targets.iter().filter(|t| t.label.starts_with(&self.typed)) {
                 out.push(Sprite {
                     rect: t.label_rect,
@@ -317,7 +363,20 @@ impl Hints {
                 });
             }
         }
-        let parts = if self.typed.is_empty() {
+        let parts = if self.grid {
+            vec![
+                HintPart::Text(if self.typed.is_empty() {
+                    "Type a cell".into()
+                } else {
+                    self.typed.to_uppercase()
+                }),
+                HintPart::Key("Return".into()),
+                HintPart::Text("click the middle".into()),
+                HintPart::Key("Backspace".into()),
+                HintPart::Text("back".into()),
+                HintPart::Key("Esc".into()),
+            ]
+        } else if self.typed.is_empty() {
             vec![
                 HintPart::Text("Type a label".into()),
                 HintPart::Key("/".into()),
@@ -331,7 +390,7 @@ impl Hints {
         } else {
             vec![
                 HintPart::Query(self.typed.to_uppercase()),
-                HintPart::Key("⌫".into()),
+                HintPart::Key("Backspace".into()),
                 HintPart::Key("Esc".into()),
             ]
         };
@@ -353,6 +412,40 @@ pub fn hint_bar(fonts: &mut Fonts, area: Rect, parts: Vec<HintPart>, size: f32) 
     Sprite { rect, kind: Kind::Hint { parts, size } }
 }
 
+/// Cells of roughly `cell` pixels covering `area`, at most `max` of them.
+pub fn grid_cells(area: Rect, cell: f32, max: usize) -> Vec<Rect> {
+    let mut size = cell.max(8.0);
+    loop {
+        let cols = ((area.w as f32 / size).round() as i32).max(1);
+        let rows = ((area.h as f32 / size).round() as i32).max(1);
+        if (cols * rows) as usize <= max.max(1) {
+            return split(area, cols, rows);
+        }
+        size *= 1.15;
+    }
+}
+
+/// A small grid inside one cell, for the second, finer pick.
+pub fn sub_cells(cell: Rect, scale: f32, max: usize) -> Vec<Rect> {
+    let n = ((cell.w.max(cell.h) as f32 / (28.0 * scale)).round() as i32).clamp(2, 5);
+    let n = (n..=n).chain((2..n).rev()).find(|n| (n * n) as usize <= max).unwrap_or(2);
+    split(cell, n, n)
+}
+
+fn split(area: Rect, cols: i32, rows: i32) -> Vec<Rect> {
+    let mut out = Vec::with_capacity((cols * rows) as usize);
+    for r in 0..rows {
+        for c in 0..cols {
+            let x0 = area.x + area.w * c / cols;
+            let x1 = area.x + area.w * (c + 1) / cols;
+            let y0 = area.y + area.h * r / rows;
+            let y1 = area.y + area.h * (r + 1) / rows;
+            out.push(Rect::new(x0, y0, x1 - x0, y1 - y0));
+        }
+    }
+    out
+}
+
 /// Decides where each label goes: centred on small things, at the left of
 /// wide ones, nudged so labels don't cover each other.
 fn place_labels(fonts: &mut Fonts, targets: &mut [Target], style: &LabelStyle, bounds: Rect) {
@@ -360,8 +453,18 @@ fn place_labels(fonts: &mut Fonts, targets: &mut [Target], style: &LabelStyle, b
     for t in targets.iter_mut() {
         let (w, h) = scene::label_size(fonts, &t.label, style);
         let r = t.rect;
+        // Icons get the label in the middle. Short text (a link, a word)
+        // gets it hanging off its left end, so the text stays readable.
+        // Wide things (fields, rows) get it just inside their left edge.
+        let iconish = r.w * 10 <= r.h * 16 && r.w < w * 3;
         let small = r.w < w * 2 + 8 || r.h < h;
-        let mut x = if small { r.cx() - w / 2 } else { r.x + 2.min(r.w - w).max(0) };
+        let mut x = if iconish {
+            r.cx() - w / 2
+        } else if small {
+            r.x - w * 3 / 4
+        } else {
+            r.x + 2.min(r.w - w).max(0)
+        };
         let mut y = r.cy() - h / 2;
         let mut cand = Rect::new(x, y, w, h);
         // Slide right (within the element), then down, to dodge earlier labels.
@@ -449,8 +552,24 @@ mod tests {
             hide_until_typed: false,
             forced: None,
             start_in_search: false,
+            grid: false,
+            bounds: Rect::new(0, 0, 800, 600),
         };
         Hints::new(&mut fonts, ts, labels, setup)
+    }
+
+    #[test]
+    fn grids_cover_the_area() {
+        let area = Rect::new(100, 50, 1000, 600);
+        let cells = grid_cells(area, 100.0, 676);
+        assert_eq!(cells.len(), 60);
+        let total: i64 = cells.iter().map(Rect::area).sum();
+        assert_eq!(total, area.area());
+        // Too many cells for the labels: they get bigger.
+        assert!(grid_cells(area, 10.0, 100).len() <= 100);
+        let sub = sub_cells(cells[0], 1.0, 26);
+        assert!(sub.len() >= 4 && sub.len() <= 25);
+        assert_eq!(sub.iter().map(Rect::area).sum::<i64>(), cells[0].area());
     }
 
     #[test]

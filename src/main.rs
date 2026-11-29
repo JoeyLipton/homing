@@ -17,6 +17,7 @@ mod scene;
 mod scroll;
 mod setup;
 mod ui;
+mod vision;
 mod watch;
 mod x11;
 

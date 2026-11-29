@@ -13,7 +13,7 @@ use x11rb::protocol::xproto::*;
 
 use crate::a11y::{self, A11y, Rect};
 use crate::cmd::{self, Cmd};
-use crate::config::{Action, Config, PointerAfter};
+use crate::config::{Action, Config, ImageDetection, PointerAfter};
 use crate::hints::{self, Hints, Outcome, Setup, Target};
 use crate::ipc;
 use crate::labels;
@@ -21,6 +21,7 @@ use crate::notify;
 use crate::scene::LabelStyle;
 use crate::scroll::{ScrollMode, Step};
 use crate::ui::Fonts;
+use crate::vision;
 use crate::watch::FileWatch;
 use crate::x11::input::{self, ClickKind};
 use crate::x11::keys::{Grabs, Key, KeyMap};
@@ -55,6 +56,14 @@ enum Mode {
         /// Where the pointer was before we parked it in the scroll area.
         pointer: (i16, i16),
     },
+    /// Click anywhere: pick a cell, then a spot inside it.
+    Grid {
+        hints: Hints,
+        focus: Focus,
+        /// The cell picked first, once there is one.
+        cell: Option<Rect>,
+        forced: Option<ClickKind>,
+    },
 }
 
 impl Mode {
@@ -63,13 +72,16 @@ impl Mode {
             Mode::Idle => "idle",
             Mode::Click { .. } => "click",
             Mode::Scroll { .. } => "scroll",
+            Mode::Grid { .. } => "grid",
         }
     }
 
     fn focus(&self) -> Option<&Focus> {
         match self {
             Mode::Idle => None,
-            Mode::Click { focus, .. } | Mode::Scroll { focus, .. } => Some(focus),
+            Mode::Click { focus, .. } | Mode::Scroll { focus, .. } | Mode::Grid { focus, .. } => {
+                Some(focus)
+            }
         }
     }
 }
@@ -373,8 +385,12 @@ impl App {
                     self.leave_mode();
                 }
                 Outcome::Click(i, kind) => self.click_target(i, kind),
-                Outcome::Grid => {}
+                Outcome::Grid => {
+                    let focus = self.mode.focus().cloned();
+                    self.start_grid(focus, None);
+                }
             },
+            Mode::Grid { .. } => self.grid_key(key),
             Mode::Scroll { scroll, .. } => match scroll.key_press(key) {
                 Step::Nothing => {}
                 Step::Redraw => self.redraw(),
@@ -396,6 +412,7 @@ impl App {
             Mode::Idle => None,
             Mode::Click { .. } => Some(Action::Click),
             Mode::Scroll { .. } => Some(Action::Scroll),
+            Mode::Grid { .. } => Some(Action::Grid),
         }
     }
 
@@ -407,7 +424,8 @@ impl App {
             Action::Click => self.start_click(None, false, false),
             Action::Search => self.start_click(None, true, false),
             Action::Scroll => self.start_scroll(),
-            Action::Windows | Action::Grid => {}
+            Action::Grid => self.start_grid(None, None),
+            Action::Windows => {}
         }
     }
 
@@ -589,15 +607,27 @@ impl App {
             return;
         }
         let mut targets = self.a11y_targets(&focus);
-        if targets.is_empty() {
-            let _ = self.xc.conn.ungrab_keyboard(x11rb::CURRENT_TIME);
-            if !chain {
-                notify::send(
-                    "Nothing to click here",
-                    "This window isn't showing Homing any buttons. `homing check` can tell you why.",
-                    false,
-                );
+        let look = match self.cfg.click.image_detection {
+            ImageDetection::Always => true,
+            ImageDetection::Auto => targets.is_empty(),
+            ImageDetection::Never => false,
+        };
+        if look {
+            let found = self.image_targets(&focus, &targets);
+            targets.extend(found);
+        }
+        let in_window = !targets.is_empty();
+        if self.cfg.click.tray_icons {
+            targets.extend(self.tray_targets());
+        }
+        if !in_window {
+            // Nothing found in the window itself: the grid can still click
+            // anywhere in it.
+            if chain {
+                let _ = self.xc.conn.ungrab_keyboard(x11rb::CURRENT_TIME);
+                return;
             }
+            self.start_grid(Some(focus), forced);
             return;
         }
         let alphabet: Vec<char> = self.cfg.labels.characters.chars().collect();
@@ -610,10 +640,172 @@ impl App {
             hide_until_typed: self.cfg.labels.hide_until_typed,
             forced,
             start_in_search: search,
+            grid: false,
+            bounds: self.screen(),
         };
         let hints = Hints::new(&mut self.fonts, targets, labels, setup);
         self.mode = Mode::Click { hints, focus, chain };
         self.redraw();
+    }
+
+    /// The whole screen, all monitors.
+    fn screen(&self) -> Rect {
+        let mut it = self.monitors.iter().map(Monitor::rect);
+        let first = it.next().unwrap_or(Rect::new(0, 0, 1 << 14, 1 << 14));
+        it.fold(first, |a, b| {
+            let x = a.x.min(b.x);
+            let y = a.y.min(b.y);
+            Rect::new(x, y, a.right().max(b.right()) - x, a.bottom().max(b.bottom()) - y)
+        })
+    }
+
+    /// Things that look clickable in a picture of the window, minus what
+    /// the app already told us about.
+    fn image_targets(&mut self, focus: &Focus, known: &[Target]) -> Vec<Target> {
+        let Some((data, w, h)) = self.xc.capture(focus.rect) else { return Vec::new() };
+        let start = Instant::now();
+        let img = vision::Gray::from_bgrx(w, h, &data, self.xc.image_lsb_first);
+        let boxes = vision::detect(&img, &vision::Params { scale: self.scale });
+        if std::env::var_os("HOMING_DEBUG").is_some() {
+            eprintln!(
+                "homing: {} things found in the picture in {:?}",
+                boxes.len(),
+                start.elapsed()
+            );
+        }
+        boxes
+            .into_iter()
+            .map(|b| b.offset(focus.rect.x, focus.rect.y))
+            .filter(|b| {
+                !known.iter().any(|t| {
+                    t.rect.intersect(b).is_some_and(|i| i.area() * 2 >= b.area().min(t.rect.area()))
+                })
+            })
+            .map(|rect| Target {
+                rect,
+                name: String::new(),
+                role: 0,
+                label: String::new(),
+                label_rect: Rect::default(),
+            })
+            .collect()
+    }
+
+    fn tray_targets(&self) -> Vec<Target> {
+        self.xc
+            .tray_icons()
+            .into_iter()
+            .map(|rect| Target {
+                rect,
+                name: "tray icon".into(),
+                role: a11y::roles::role::PUSH_BUTTON,
+                label: String::new(),
+                label_rect: Rect::default(),
+            })
+            .collect()
+    }
+
+    /// Grid mode over the focused window (or the monitor, with nothing
+    /// focused). Keeps the keyboard if click mode already has it.
+    fn start_grid(&mut self, focus: Option<Focus>, forced: Option<ClickKind>) {
+        let had_keyboard = !matches!(self.mode, Mode::Idle) || focus.is_some();
+        let focus = match focus {
+            Some(f) => f,
+            None => {
+                self.leave_mode();
+                self.focus()
+            }
+        };
+        if !matches!(self.mode, Mode::Idle) {
+            // Keep the grab: just swap the mode.
+            self.mode = Mode::Idle;
+        }
+        if !had_keyboard && !self.grab_keyboard() {
+            return;
+        }
+        let alphabet: Vec<char> = self.cfg.labels.characters.chars().collect();
+        let max = alphabet.len() * alphabet.len();
+        let cells = hints::grid_cells(focus.rect, 110.0 * self.scale, max);
+        let hints = self.grid_hints(cells, alphabet, &focus, forced);
+        self.mode = Mode::Grid { hints, focus, cell: None, forced };
+        self.redraw();
+    }
+
+    fn grid_hints(
+        &mut self,
+        cells: Vec<Rect>,
+        alphabet: Vec<char>,
+        focus: &Focus,
+        forced: Option<ClickKind>,
+    ) -> Hints {
+        // The second step's cells are small; smaller labels hide less.
+        let fine = cells.first().is_some_and(|c| c.w < (60.0 * self.scale) as i32);
+        let targets: Vec<Target> = cells
+            .into_iter()
+            .map(|rect| Target {
+                rect,
+                name: String::new(),
+                role: 0,
+                label: String::new(),
+                label_rect: Rect::default(),
+            })
+            .collect();
+        let labels = crate::labels::codes(targets.len(), &alphabet, 1);
+        let mut style = self.label_style();
+        if fine {
+            style.size = (style.size * 0.85).round();
+        }
+        let setup = Setup {
+            alphabet,
+            style,
+            window: focus.rect,
+            hide_until_typed: false,
+            forced,
+            start_in_search: false,
+            grid: true,
+            bounds: self.screen(),
+        };
+        Hints::new(&mut self.fonts, targets, labels, setup)
+    }
+
+    fn grid_key(&mut self, key: Key) {
+        let Mode::Grid { hints, cell, .. } = &mut self.mode else { return };
+        use crate::x11::keys::sym;
+        // In the second step, Return clicks the middle of the cell and
+        // Backspace goes back to the first.
+        if let Some(c) = *cell {
+            if matches!(key.keysym, sym::RETURN | sym::KP_ENTER) {
+                let kind = hints.kind_for(&key);
+                self.click_point(c.cx(), c.cy(), kind, false, false);
+                return;
+            }
+            if key.keysym == sym::BACKSPACE && hints.typed().is_empty() {
+                let Mode::Grid { focus, forced, .. } = &self.mode else { return };
+                let (focus, forced) = (focus.clone(), *forced);
+                self.mode = Mode::Idle;
+                self.start_grid(Some(focus), forced);
+                return;
+            }
+        }
+        match hints.key(key) {
+            Outcome::Nothing | Outcome::Bump | Outcome::Grid => {}
+            Outcome::Redraw => self.redraw(),
+            Outcome::Cancel => self.leave_mode(),
+            Outcome::Click(i, kind) => {
+                let rect = hints.targets[i].rect;
+                if cell.is_some() {
+                    self.click_point(rect.cx(), rect.cy(), kind, false, false);
+                    return;
+                }
+                let Mode::Grid { focus, forced, .. } = &self.mode else { return };
+                let (focus, forced) = (focus.clone(), *forced);
+                let alphabet: Vec<char> = self.cfg.labels.characters.chars().collect();
+                let subs = hints::sub_cells(rect, self.scale, alphabet.len());
+                let hints = self.grid_hints(subs, alphabet, &focus, forced);
+                self.mode = Mode::Grid { hints, focus, cell: Some(rect), forced };
+                self.redraw();
+            }
+        }
     }
 
     fn redraw(&mut self) {
@@ -621,6 +813,7 @@ impl App {
             Mode::Idle => return,
             Mode::Click { hints, .. } => hints.sprites(&mut self.fonts),
             Mode::Scroll { scroll, .. } => scroll.sprites(&mut self.fonts),
+            Mode::Grid { hints, .. } => hints.sprites(&mut self.fonts),
         };
         if let Err(e) = self.overlay.present(&self.xc, &mut self.fonts, &sprites) {
             eprintln!("homing: couldn't draw the labels: {e}");
@@ -631,10 +824,15 @@ impl App {
         let Mode::Click { hints, chain, .. } = &self.mode else { return };
         let Some(t) = hints.targets.get(i).cloned() else { return };
         let chain = *chain || self.cfg.click.chain;
+        let (x, y) = t.click_point();
+        self.click_point(x, y, kind, t.is_text_input(), chain);
+    }
+
+    /// Leaves the mode and clicks at (x, y).
+    fn click_point(&mut self, x: i32, y: i32, kind: ClickKind, text_input: bool, chain: bool) {
         self.leave_mode();
         input::release_modifiers(&self.xc, &self.modifier_codes);
         let before = self.xc.pointer();
-        let (x, y) = t.click_point();
         if let Err(e) = input::click(&self.xc, x, y, kind) {
             eprintln!("homing: click failed: {e}");
             return;
@@ -657,7 +855,7 @@ impl App {
             self.store.save();
         }
         // Keep going, unless the click was into a text field (you'll want to type).
-        if chain && !t.is_text_input() && kind.button == input::Button::Left {
+        if chain && !text_input && kind.button == input::Button::Left {
             self.chain_at = Some(Instant::now() + Duration::from_millis(260));
         }
     }
@@ -690,7 +888,11 @@ impl App {
                 self.action(Action::Scroll);
                 String::new()
             }
-            Cmd::Windows | Cmd::Grid | Cmd::Settings(_) => String::new(),
+            Cmd::Grid => {
+                self.action(Action::Grid);
+                String::new()
+            }
+            Cmd::Windows | Cmd::Settings(_) => String::new(),
             Cmd::Pause => {
                 self.paused = true;
                 self.leave_mode();

@@ -423,6 +423,74 @@ impl Xc {
             .unwrap_or((0, 0))
     }
 
+    /// A picture of part of the screen, as 32-bit pixels in the server's
+    /// byte order. Returns (pixels, width, height).
+    pub fn capture(&self, r: Rect) -> Option<(Vec<u8>, usize, usize)> {
+        if self.root_depth != 24 && self.root_depth != 32 {
+            return None;
+        }
+        let screen = self.window_rect(self.root)?;
+        let r = r.intersect(&screen)?;
+        let img = self
+            .conn
+            .get_image(
+                ImageFormat::Z_PIXMAP,
+                self.root,
+                r.x as i16,
+                r.y as i16,
+                r.w as u16,
+                r.h as u16,
+                !0,
+            )
+            .ok()?
+            .reply()
+            .ok()?;
+        let (w, h) = (r.w as usize, r.h as usize);
+        (img.data.len() >= w * h * 4).then_some((img.data, w, h))
+    }
+
+    /// Where the system tray icons are (i3bar, polybar…): mapped windows a
+    /// few levels below the root that carry `_XEMBED_INFO`.
+    pub fn tray_icons(&self) -> Vec<Rect> {
+        let mut out = Vec::new();
+        let mut level = vec![self.root];
+        for _ in 0..4 {
+            let trees: Vec<_> = level.iter().map(|&w| self.conn.query_tree(w).ok()).collect();
+            let mut next = Vec::new();
+            for t in trees.into_iter().flatten() {
+                if let Ok(r) = t.reply() {
+                    next.extend(r.children);
+                }
+            }
+            if next.is_empty() {
+                break;
+            }
+            let props: Vec<_> = next
+                .iter()
+                .map(|&w| {
+                    self.conn
+                        .get_property(false, w, self.atoms._XEMBED_INFO, AtomEnum::ANY, 0, 2)
+                        .ok()
+                })
+                .collect();
+            for (&w, p) in next.iter().zip(props) {
+                let embedded = p
+                    .and_then(|c| c.reply().ok())
+                    .is_some_and(|r| r.format == 32 && !r.value.is_empty());
+                if embedded
+                    && self.wm_class(w).is_none_or(|(_, c)| !c.eq_ignore_ascii_case("homing"))
+                    && let Some(rect) = self.window_rect(w)
+                    && rect.w > 4
+                    && rect.h > 4
+                {
+                    out.push(rect);
+                }
+            }
+            level = next;
+        }
+        out
+    }
+
     /// Asks XKB to report a held key as presses followed by one release,
     /// rather than a release/press pair for every repeat.
     pub fn detectable_autorepeat(&self) {

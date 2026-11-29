@@ -285,9 +285,12 @@ impl A11y {
                 .collect(),
             None => Vec::new(),
         };
-        if candidates.is_empty() {
+        let by_pid = !candidates.is_empty();
+        if !by_pid {
             // Sandboxed apps (Flatpak) live in their own pid namespace. Fall
-            // back to looking at every app's windows.
+            // back to looking at every app's windows, but only trust an
+            // exact title match: otherwise a window with no accessibility
+            // (a terminal, say) would get another app's buttons.
             candidates = apps;
         }
         // Each candidate app's top-level windows.
@@ -362,8 +365,7 @@ impl A11y {
                 best = Some((score, f));
             }
         }
-        // With no pid match and nothing else going for it, it's a guess.
-        Ok(best.filter(|(s, _)| win.pid.is_some() || *s >= 4).map(|(_, f)| f))
+        Ok(best.filter(|(s, _)| by_pid || *s >= 8).map(|(_, f)| f))
     }
 
     /// The toolkit an app is built with ("gtk" is GTK 3, "GTK" is GTK 4).
