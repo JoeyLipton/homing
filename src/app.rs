@@ -1100,9 +1100,17 @@ impl App {
     /// the apps already told us about. The pictures are taken one after
     /// another and looked at side by side.
     fn image_targets(&mut self, windows: &[&Focus], known: &[Target]) -> Vec<Target> {
+        // The window's own picture, so nothing behind or on top of it gets
+        // in; the screen if that doesn't work.
         let shots: Vec<(&Focus, Vec<u8>, usize, usize)> = windows
             .iter()
-            .filter_map(|v| self.xc.capture(v.rect).map(|(data, w, h)| (*v, data, w, h)))
+            .filter_map(|v| {
+                let own = v
+                    .win
+                    .and_then(|w| self.xc.capture_window(w))
+                    .filter(|(_, w, h)| (*w as i32, *h as i32) == (v.rect.w, v.rect.h));
+                own.or_else(|| self.xc.capture(v.rect)).map(|(data, w, h)| (*v, data, w, h))
+            })
             .collect();
         let start = Instant::now();
         let params = vision::Params { scale: self.scale };
@@ -1134,6 +1142,10 @@ impl App {
                 let b = b.offset(v.rect.x, v.rect.y);
                 if debug {
                     eprintln!("homing:   {},{} {}x{}", b.x, b.y, b.w, b.h);
+                }
+                // Off every screen (a window hanging over the edge).
+                if !self.monitors.iter().any(|m| m.rect().contains_point(b.cx(), b.cy())) {
+                    continue;
                 }
                 let known_here = known.iter().any(|t| {
                     t.rect

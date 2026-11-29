@@ -554,6 +554,25 @@ impl Xc {
         (img.data.len() >= w * h * 4).then_some((img.data, w, h))
     }
 
+    /// A picture of a window's own contents rather than of the screen
+    /// where it is. A see-through window's background comes out as its own
+    /// flat colour instead of whatever shows through it (and, with a
+    /// compositor, windows on top of it don't get in the way).
+    pub fn capture_window(&self, win: Window) -> Option<(Vec<u8>, usize, usize)> {
+        let g = self.conn.get_geometry(win).ok()?.reply().ok()?;
+        if g.depth != 24 && g.depth != 32 {
+            return None;
+        }
+        let img = self
+            .conn
+            .get_image(ImageFormat::Z_PIXMAP, win, 0, 0, g.width, g.height, !0)
+            .ok()?
+            .reply()
+            .ok()?;
+        let (w, h) = (g.width as usize, g.height as usize);
+        (img.data.len() >= w * h * 4).then_some((img.data, w, h))
+    }
+
     /// Where the system tray icons are (i3bar, polybar…): mapped windows a
     /// few levels below the root that carry `_XEMBED_INFO`.
     pub fn tray_icons(&self) -> Vec<Rect> {
