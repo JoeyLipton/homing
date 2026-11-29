@@ -816,15 +816,33 @@ impl Settings {
             }
         }
         y = card.bottom() + 10.0;
-        ui.p.text(
-            X0 + 4.0,
-            y,
-            "While recording: Escape cancels, Backspace clears.",
-            FontKind::Medium,
-            11.0,
-            FAINT,
-        );
-        y += 30.0;
+        if let Some(action) = self.recording {
+            // Modifiers on their own can't be pressed "as a combo", so offer them.
+            ui.p.text(X0 + 4.0, y, "Or tap a key on its own:", FontKind::Medium, 11.5, MUTED);
+            y += 22.0;
+            let mut x = X0 + 4.0;
+            for (i, (name, label, _)) in keys::TAPS.iter().take(5).enumerate() {
+                let w = ui.p.text_w(label, FontKind::Semi, 11.5) + 26.0;
+                if widgets::chip(ui, idn("k.tap", i), R::new(x, y, w, 28.0), label, false) {
+                    ctx.cfg.shortcuts.set(action, (*name).to_string());
+                    self.recording = None;
+                    ctx.changed = true;
+                    ctx.send(UiCmd::Regrab);
+                }
+                x += w + 8.0;
+            }
+            y += 40.0;
+        } else {
+            ui.p.text(
+                X0 + 4.0,
+                y,
+                "While recording: Escape cancels, Backspace clears. A tap of Right Ctrl (and others) works too.",
+                FontKind::Medium,
+                11.0,
+                FAINT,
+            );
+            y += 30.0;
+        }
 
         let (card, clicked) = Self::toggle_row(
             ui,

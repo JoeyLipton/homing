@@ -188,6 +188,23 @@ const PRETTY: &[(&str, &str)] = &[
     ("Next", "PgDn"),
 ];
 
+/// Modifiers that work as a shortcut on their own: tap and let go.
+pub const TAPS: &[(&str, &str, u32)] = &[
+    ("Ctrl_R", "Right Ctrl", 0xffe4),
+    ("Alt_R", "Right Alt", 0xffea),
+    ("Super_R", "Right Super", 0xffec),
+    ("Shift_R", "Right Shift", 0xffe2),
+    ("Ctrl_L", "Left Ctrl", 0xffe3),
+    ("Alt_L", "Left Alt", 0xffe9),
+    ("Hyper_L", "Hyper", 0xffed),
+];
+
+/// The keysym of a tap shortcut ("Ctrl_R", "Control_R"…), if it is one.
+pub fn parse_tap(s: &str) -> Option<u32> {
+    let s = s.trim().replace("Control", "Ctrl");
+    TAPS.iter().find(|(n, _, _)| n.eq_ignore_ascii_case(&s)).map(|t| t.2)
+}
+
 pub fn keysym_name(s: u32) -> Option<String> {
     if let Some((n, _)) = NAMED.iter().find(|(_, v)| *v == s) {
         return Some((*n).to_string());
@@ -268,6 +285,11 @@ pub fn pretty(s: &str) -> String {
     if s.trim().is_empty() {
         return "Not set".into();
     }
+    if let Some(k) = parse_tap(s)
+        && let Some((_, name, _)) = TAPS.iter().find(|t| t.2 == k)
+    {
+        return format!("Tap {name}");
+    }
     s.split('+')
         .map(|p| {
             let p = p.trim();
@@ -287,6 +309,8 @@ pub fn pretty(s: &str) -> String {
 #[derive(Default)]
 pub struct Grabs {
     grabbed: Vec<(u8, u16, Action)>,
+    /// Tap shortcuts: a modifier's keycode and what it does.
+    taps: Vec<(u8, Action)>,
     /// Shortcuts we couldn't grab (usually because another program has them).
     pub failed: Vec<Action>,
 }
@@ -298,6 +322,13 @@ impl Grabs {
             return;
         }
         for action in Action::ALL {
+            if let Some(sym) = parse_tap(cfg.get(action)) {
+                match km.keycode(sym) {
+                    Some(code) => self.taps.push((code, action)),
+                    None => self.failed.push(action),
+                }
+                continue;
+            }
             let Some(hk) = parse_hotkey(cfg.get(action)) else {
                 continue;
             };
@@ -337,7 +368,13 @@ impl Grabs {
             }
         }
         self.grabbed.clear();
+        self.taps.clear();
         self.failed.clear();
+    }
+
+    /// The action of a tap shortcut on this key, if any.
+    pub fn tap(&self, code: u8) -> Option<Action> {
+        self.taps.iter().find(|&&(c, _)| c == code).map(|&(_, a)| a)
     }
 
     pub fn lookup(&self, code: u8, state: u16) -> Option<Action> {
@@ -361,6 +398,9 @@ mod tests {
         assert_eq!(h.keysym, 0x73);
         assert_eq!(format_hotkey(h).unwrap(), "Super+Shift+s");
         assert_eq!(pretty("Super+Shift+s"), "Super + Shift + S");
+        assert_eq!(pretty("Ctrl_R"), "Tap Right Ctrl");
+        assert_eq!(parse_tap("control_r"), Some(0xffe4));
+        assert_eq!(parse_tap("Super+c"), None);
         assert_eq!(parse_hotkey("Hyper+space").unwrap().mods, HYPER);
         assert_eq!(parse_hotkey("$mod+c").unwrap().mods, SUPER);
         assert!(parse_hotkey("Meta+x").is_none());

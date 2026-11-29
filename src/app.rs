@@ -145,6 +145,10 @@ pub struct App {
     view_status: Status,
     /// When Caps Lock was last turned (back) into Hyper.
     hyper_at: Option<Instant>,
+    /// A modifier pressed on its own, maybe about to be a tap shortcut.
+    tap: Option<(u8, Instant)>,
+    /// XTEST devices: their events are our own clicks and keys.
+    xtest_devices: Vec<u16>,
     running: bool,
 }
 
@@ -219,8 +223,11 @@ impl App {
             ui_cmds: Vec::new(),
             view_status: Status::default(),
             hyper_at: None,
+            tap: None,
+            xtest_devices: Vec::new(),
             running: true,
         };
+        app.xtest_devices = app.xc.raw_input();
         app.apply_hyper();
         app.refresh_monitors()?;
         app.regrab();
@@ -425,6 +432,20 @@ impl App {
     fn handle_event(&mut self, ev: Event) -> Res<()> {
         match ev {
             Event::KeyPress(e) => self.on_key(e),
+            // Keys from any device count, including XTEST (our own fake key
+            // events are only modifier releases, which can't complete a tap).
+            // While a mode holds the keyboard these don't come; on_key and
+            // KeyRelease handle taps then.
+            Event::XinputRawKeyPress(e) => self.tap_press(e.detail as u8),
+            Event::XinputRawKeyRelease(e) => self.tap_release(e.detail as u8),
+            Event::XinputRawButtonPress(e) if !self.xtest_devices.contains(&e.sourceid) => {
+                self.tap = None;
+                // A real click while labels are up: they're out of date.
+                if !matches!(self.mode, Mode::Idle) {
+                    self.chain_at = None;
+                    self.leave_mode();
+                }
+            }
             Event::ButtonPress(e) => {
                 self.on_button(e.event, e.detail, e.event_x, e.event_y, e.root_x, e.root_y, true)
             }
@@ -491,6 +512,9 @@ impl App {
             Event::KeyRelease(e) => {
                 if let Mode::Scroll { scroll, .. } = &mut self.mode {
                     scroll.key_release(e.detail);
+                }
+                if !matches!(self.mode, Mode::Idle) {
+                    self.tap_release(e.detail);
                 }
             }
             Event::Expose(e) if self.overlay.owns(e.window) => {
@@ -572,6 +596,10 @@ impl App {
             }
             return;
         }
+        self.tap_press(e.detail);
+        if self.grabs.tap(e.detail).is_some() {
+            return;
+        }
         // A mode's own shortcut closes it again.
         if let Some(a) = self.grabs.lookup(e.detail, u16::from(e.state))
             && self.mode_action() == Some(a)
@@ -624,6 +652,32 @@ impl App {
                 }
                 Step::Exit => self.leave_mode(),
             },
+        }
+    }
+
+    /// A key went down: a tap shortcut's modifier starts a tap, anything
+    /// else spoils it.
+    fn tap_press(&mut self, code: u8) {
+        self.tap = self.grabs.tap(code).map(|_| (code, Instant::now()));
+    }
+
+    /// A key came up: if it's the tapped modifier, with no other key in
+    /// between and quickly enough, that's the shortcut.
+    fn tap_release(&mut self, code: u8) {
+        let Some((down, at)) = self.tap else { return };
+        if down != code {
+            return;
+        }
+        self.tap = None;
+        if at.elapsed() >= Duration::from_millis(450) {
+            return;
+        }
+        let Some(a) = self.grabs.tap(code) else { return };
+        if self.mode_action() == Some(a) {
+            self.chain_at = None;
+            self.leave_mode();
+        } else if self.menu.is_none() {
+            self.action(a);
         }
     }
 

@@ -553,6 +553,37 @@ impl Xc {
         out
     }
 
+    /// Asks for raw key and button events from every keyboard and mouse, for
+    /// tap shortcuts and for noticing clicks. Returns the ids of the XTEST
+    /// devices, whose events are Homing's own.
+    pub fn raw_input(&self) -> Vec<u16> {
+        use x11rb::protocol::xinput::{self, ConnectionExt as _};
+        let ok =
+            self.conn.xinput_xi_query_version(2, 2).ok().and_then(|c| c.reply().ok()).is_some();
+        if !ok {
+            return Vec::new();
+        }
+        let mask = xinput::XIEventMask::RAW_KEY_PRESS
+            | xinput::XIEventMask::RAW_KEY_RELEASE
+            | xinput::XIEventMask::RAW_BUTTON_PRESS;
+        let _ = self.conn.xinput_xi_select_events(
+            self.root,
+            &[xinput::EventMask { deviceid: xinput::Device::ALL_MASTER.into(), mask: vec![mask] }],
+        );
+        self.conn
+            .xinput_xi_query_device(xinput::Device::ALL)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .map(|r| {
+                r.infos
+                    .into_iter()
+                    .filter(|d| String::from_utf8_lossy(&d.name).contains("XTEST"))
+                    .map(|d| d.deviceid)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     /// Asks XKB to report a held key as presses followed by one release,
     /// rather than a release/press pair for every repeat.
     pub fn detectable_autorepeat(&self) {
