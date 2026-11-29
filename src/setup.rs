@@ -351,6 +351,23 @@ pub fn setup(args: &[String]) -> ExitCode {
     if failed { ExitCode::FAILURE } else { ExitCode::SUCCESS }
 }
 
+/// Whether a process is built on a toolkit that talks to the accessibility
+/// system (GTK, Qt, Firefox's engine). If such an app isn't on the bus, it
+/// was opened before accessibility was turned on and needs a restart.
+pub fn uses_accessible_toolkit(pid: u32) -> bool {
+    const LIBS: &[&str] = &[
+        "libgtk-3.so",
+        "libgtk-4.so",
+        "libQt5Gui.so",
+        "libQt6Gui.so",
+        "libxul.so",
+        "libatk-bridge-2.0.so",
+    ];
+    std::fs::read_to_string(format!("/proc/{pid}/maps"))
+        .map(|maps| maps.lines().any(|l| LIBS.iter().any(|lib| l.contains(lib))))
+        .unwrap_or(false)
+}
+
 /// Whether a running process was started with the flag.
 fn has_flag(pid: u32) -> bool {
     std::fs::read(format!("/proc/{pid}/cmdline"))

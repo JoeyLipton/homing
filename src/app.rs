@@ -149,6 +149,8 @@ pub struct App {
     hyper_at: Option<Instant>,
     /// A modifier pressed on its own, maybe about to be a tap shortcut.
     tap: Option<(u8, Instant)>,
+    /// Apps already told they need a restart to share their buttons.
+    told_restart: std::collections::HashSet<u32>,
     /// XTEST devices: their events are our own clicks and keys.
     xtest_devices: Vec<u16>,
     running: bool,
@@ -227,6 +229,7 @@ impl App {
             view_status: Status::default(),
             hyper_at: None,
             tap: None,
+            told_restart: std::collections::HashSet::new(),
             xtest_devices: Vec::new(),
             running: true,
         };
@@ -849,19 +852,39 @@ impl App {
     }
 
     /// Clickable things in the focused window, from the app itself.
-    fn a11y_targets(&mut self, focus: &Focus) -> Vec<Target> {
-        let Some(found) = self.a11y_found(focus) else { return Vec::new() };
-        found
-            .elements
-            .into_iter()
-            .map(|e| Target {
-                rect: e.rect,
-                name: e.name,
-                role: e.role,
-                label: String::new(),
-                label_rect: Rect::default(),
-            })
-            .collect()
+    /// None when the window's app isn't on the accessibility bus at all.
+    fn a11y_targets(&mut self, focus: &Focus) -> Option<Vec<Target>> {
+        let found = self.a11y_found(focus)?;
+        Some(
+            found
+                .elements
+                .into_iter()
+                .map(|e| Target {
+                    rect: e.rect,
+                    name: e.name,
+                    role: e.role,
+                    label: String::new(),
+                    label_rect: Rect::default(),
+                })
+                .collect(),
+        )
+    }
+
+    /// The focused app could share its buttons but doesn't: it was opened
+    /// before accessibility was on. Says so, once per app, rather than
+    /// leaving you to wonder why its labels are only guesses.
+    fn suggest_restart(&mut self, focus: &Focus) {
+        let Some(pid) = focus.win.and_then(|w| self.xc.pid(w)) else { return };
+        if !setup::uses_accessible_toolkit(pid) || !self.told_restart.insert(pid) {
+            return;
+        }
+        let name =
+            if focus.class.is_empty() { "This app".to_string() } else { focus.class.clone() };
+        notify::send(
+            &format!("{name} isn't sharing its buttons"),
+            "It was opened before accessibility was turned on, so Homing is guessing from a picture of it. Restart it and Homing will label its real buttons.",
+            false,
+        );
     }
 
     fn start_scroll(&mut self) {
@@ -918,7 +941,11 @@ impl App {
             );
             return;
         }
-        let mut targets = self.a11y_targets(&focus);
+        let shared = self.a11y_targets(&focus);
+        if shared.is_none() {
+            self.suggest_restart(&focus);
+        }
+        let mut targets = shared.unwrap_or_default();
         let look = match self.cfg.click.image_detection {
             ImageDetection::Always => true,
             ImageDetection::Auto => targets.is_empty(),
@@ -991,6 +1018,15 @@ impl App {
                 boxes.len(),
                 start.elapsed()
             );
+            for b in &boxes {
+                eprintln!(
+                    "homing:   {},{} {}x{}",
+                    b.x + focus.rect.x,
+                    b.y + focus.rect.y,
+                    b.w,
+                    b.h
+                );
+            }
         }
         boxes
             .into_iter()
