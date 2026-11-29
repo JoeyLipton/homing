@@ -4,6 +4,8 @@
 //! Modes build a list of [`Sprite`]s in screen coordinates. The overlay
 //! draws the ones on each monitor and uploads only the pixels that changed.
 
+use std::sync::Arc;
+
 use crate::a11y::Rect;
 use crate::config::Theme;
 use crate::ui::{Col, FontKind, Fonts, Painter, R};
@@ -83,6 +85,10 @@ pub enum Kind {
     Ring { color: Col, width: f32, radius: f32, fill: Option<Col> },
     /// A round number badge (scroll areas).
     Badge { text: String, size: f32, active: bool },
+    /// Darkens a whole monitor (window overview).
+    Dim(Col),
+    /// A window in the overview.
+    Card(Box<Card>),
     /// The bar at the bottom that says what you can type.
     Hint { parts: Vec<HintPart>, size: f32 },
 }
@@ -94,6 +100,21 @@ pub enum HintPart {
     /// A key, drawn as a little keycap.
     Key(String),
     Text(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct Card {
+    pub title: String,
+    pub subtitle: String,
+    pub label: String,
+    pub typed: usize,
+    pub style: LabelStyle,
+    pub focused: bool,
+    /// The window wants attention.
+    pub urgent: bool,
+    /// Premultiplied RGBA thumbnail and its size.
+    pub thumb: Option<(Arc<Vec<u8>>, u32, u32)>,
+    pub icon: Option<(Arc<Vec<u8>>, u32, u32)>,
 }
 
 #[derive(Debug, Clone)]
@@ -117,7 +138,8 @@ pub fn margin(kind: &Kind) -> i32 {
         Kind::Label { .. } => 3,
         Kind::Hint { .. } => 10,
         Kind::Ring { width, .. } => *width as i32 + 1,
-        Kind::Badge { .. } => 2,
+        Kind::Badge { .. } | Kind::Dim(_) => 2,
+        Kind::Card(_) => 12,
     }
 }
 
@@ -147,6 +169,8 @@ pub fn draw(p: &mut Painter, s: &Sprite, origin: (i32, i32)) {
             p.text_center(r, text, FontKind::Bold, *size, Col(255, 255, 255, 255));
         }
         Kind::Hint { parts, size } => draw_hint(p, r, parts, *size),
+        Kind::Dim(c) => p.rrect(r, 0.0, *c),
+        Kind::Card(c) => draw_card(p, r, c),
     }
 }
 
@@ -239,5 +263,84 @@ fn draw_hint(p: &mut Painter, r: R, parts: &[HintPart], size: f32) {
                 x += p.text_vc(x, cy, t, FontKind::Medium, size, Col(205, 205, 212, 255));
             }
         }
+    }
+}
+
+fn draw_card(p: &mut Painter, r: R, c: &Card) {
+    let rad = 14.0;
+    p.rrect(R::new(r.x - 2.0, r.y + 3.0, r.w + 4.0, r.h + 6.0), rad + 2.0, Col(0, 0, 0, 60));
+    p.rrect_vgrad(r, rad, Col(46, 46, 54, 245), Col(30, 30, 36, 245));
+    let edge = if c.focused {
+        ACCENT
+    } else if c.urgent {
+        Col(229, 57, 53, 255)
+    } else {
+        Col(255, 255, 255, 34)
+    };
+    p.rrect_stroke(r, rad, if c.focused || c.urgent { 2.0 } else { 1.0 }, edge);
+    let pad = 10.0;
+    let title_h = c.style.size * 1.4;
+    let sub_h = c.style.size * 1.2;
+    let thumb_area =
+        R::new(r.x + pad, r.y + pad, r.w - pad * 2.0, r.h - pad * 2.5 - title_h - sub_h);
+    if let Some((data, w, h)) = &c.thumb {
+        blit_fit(p, thumb_area, data, *w, *h, 8.0);
+    } else {
+        p.rrect(thumb_area, 8.0, Col(255, 255, 255, 10));
+        if let Some((data, w, h)) = &c.icon {
+            let s = (thumb_area.h * 0.45).min(thumb_area.w * 0.45).min(96.0);
+            let ir = R::new(thumb_area.cx() - s / 2.0, thumb_area.cy() - s / 2.0, s, s);
+            blit_fit(p, ir, data, *w, *h, 0.0);
+        }
+    }
+    let ty = thumb_area.bottom() + pad * 0.7;
+    let title = p.ellipsize(&c.title, FontKind::Semi, c.style.size, r.w - pad * 2.0);
+    p.text(r.x + pad, ty, &title, FontKind::Semi, c.style.size, Col(245, 245, 248, 255));
+    let sub = p.ellipsize(&c.subtitle, FontKind::Medium, c.style.size * 0.85, r.w - pad * 2.0);
+    p.text(
+        r.x + pad,
+        ty + title_h,
+        &sub,
+        FontKind::Medium,
+        c.style.size * 0.85,
+        Col(180, 180, 190, 255),
+    );
+    // The label sits on the thumbnail's top-left corner.
+    let (lw, lh) = label_size(p.fonts, &c.label, &c.style);
+    let scale = 1.3;
+    let lr = R::new(thumb_area.x + 8.0, thumb_area.y + 8.0, lw as f32 * scale, lh as f32 * scale);
+    let big = LabelStyle { theme: c.style.theme, size: c.style.size * scale };
+    draw_label(p, lr, &c.label, c.typed, &big, false);
+}
+
+/// Draws premultiplied RGBA pixels scaled to fit `area`, keeping the
+/// aspect ratio, with rounded corners.
+fn blit_fit(p: &mut Painter, area: R, data: &[u8], w: u32, h: u32, radius: f32) {
+    let Some(src) = tiny_skia::PixmapRef::from_bytes(data, w, h) else { return };
+    let sx = area.w / w as f32;
+    let sy = area.h / h as f32;
+    let s = sx.min(sy);
+    let (dw, dh) = (w as f32 * s, h as f32 * s);
+    let dx = area.x + (area.w - dw) / 2.0;
+    let dy = area.y + (area.h - dh) / 2.0;
+    let paint = tiny_skia::Paint {
+        shader: tiny_skia::Pattern::new(
+            src,
+            tiny_skia::SpreadMode::Pad,
+            tiny_skia::FilterQuality::Bilinear,
+            1.0,
+            tiny_skia::Transform::from_row(s, 0.0, 0.0, s, dx, dy),
+        ),
+        anti_alias: true,
+        ..Default::default()
+    };
+    if let Some(path) = crate::ui::paint::rrect_path(R::new(dx, dy, dw, dh), radius) {
+        p.pm.fill_path(
+            &path,
+            &paint,
+            tiny_skia::FillRule::Winding,
+            tiny_skia::Transform::identity(),
+            None,
+        );
     }
 }

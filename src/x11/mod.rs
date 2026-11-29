@@ -50,6 +50,10 @@ x11rb::atom_manager! {
         _XEMBED_INFO,
         RESOURCE_MANAGER,
         AT_SPI_BUS,
+        I3_SOCKET_PATH,
+        _NET_WM_DESKTOP,
+        _NET_DESKTOP_NAMES,
+        _NET_CURRENT_DESKTOP,
     }
 }
 
@@ -340,6 +344,77 @@ impl Xc {
         out.sort_by_key(|c| c.to_ascii_lowercase());
         out.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
         out
+    }
+
+    /// i3's IPC socket, from the root window.
+    pub fn i3_socket(&self) -> Option<String> {
+        let r = self
+            .conn
+            .get_property(false, self.root, self.atoms.I3_SOCKET_PATH, AtomEnum::ANY, 0, 1024)
+            .ok()?
+            .reply()
+            .ok()?;
+        let s = String::from_utf8_lossy(&r.value).trim_end_matches('\0').to_string();
+        (!s.is_empty()).then_some(s)
+    }
+
+    /// The raw `_NET_WM_ICON` value of a window.
+    pub fn icon_data(&self, win: Window) -> Vec<u32> {
+        self.conn
+            .get_property(false, win, self.atoms._NET_WM_ICON, AtomEnum::CARDINAL, 0, 1 << 20)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .and_then(|r| r.value32().map(Iterator::collect))
+            .unwrap_or_default()
+    }
+
+    /// Asks the window manager to switch to a window (EWMH).
+    pub fn activate(&self, win: Window) -> Res<()> {
+        let msg = ClientMessageEvent::new(
+            32,
+            win,
+            self.atoms._NET_ACTIVE_WINDOW,
+            [2, x11rb::CURRENT_TIME, 0, 0, 0],
+        );
+        self.conn.send_event(
+            false,
+            self.root,
+            EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+            msg,
+        )?;
+        self.conn.flush()?;
+        Ok(())
+    }
+
+    /// The name of the desktop (workspace) a window is on (EWMH).
+    pub fn desktop_name(&self, win: Window) -> String {
+        let idx = self
+            .conn
+            .get_property(false, win, self.atoms._NET_WM_DESKTOP, AtomEnum::CARDINAL, 0, 1)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .and_then(|r| r.value32().and_then(|mut v| v.next()));
+        let Some(idx) = idx else { return String::new() };
+        let names = self
+            .conn
+            .get_property(
+                false,
+                self.root,
+                self.atoms._NET_DESKTOP_NAMES,
+                self.atoms.UTF8_STRING,
+                0,
+                4096,
+            )
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .map(|r| r.value)
+            .unwrap_or_default();
+        names
+            .split(|&b| b == 0)
+            .nth(idx as usize)
+            .map(|n| String::from_utf8_lossy(n).into_owned())
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| (idx + 1).to_string())
     }
 
     /// The `AT_SPI_BUS` property at-spi-bus-launcher puts on the root window.

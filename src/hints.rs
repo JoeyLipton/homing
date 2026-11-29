@@ -174,6 +174,25 @@ impl Hints {
     }
 
     /// What's been typed so far.
+    /// Which targets are showing right now, each with whether it's the
+    /// selected search match. For modes that draw targets their own way.
+    pub fn showing(&self) -> Vec<(usize, bool)> {
+        match &self.search {
+            Some(_) => self
+                .search_matches()
+                .into_iter()
+                .enumerate()
+                .map(|(rank, i)| (i, rank == self.selected))
+                .collect(),
+            None => self.label_matches().into_iter().map(|i| (i, false)).collect(),
+        }
+    }
+
+    /// The search text, while searching.
+    pub fn query(&self) -> Option<&str> {
+        self.search.as_deref()
+    }
+
     pub fn typed(&self) -> &str {
         &self.typed
     }

@@ -15,9 +15,11 @@ use crate::a11y::{self, A11y, Rect};
 use crate::cmd::{self, Cmd};
 use crate::config::{Action, Config, ImageDetection, PointerAfter};
 use crate::hints::{self, Hints, Outcome, Setup, Target};
+use crate::i3;
 use crate::ipc;
 use crate::labels;
 use crate::notify;
+use crate::overview::{self, Overview, Pick, Thumbs, Win};
 use crate::scene::LabelStyle;
 use crate::scroll::{ScrollMode, Step};
 use crate::ui::Fonts;
@@ -56,6 +58,11 @@ enum Mode {
         /// Where the pointer was before we parked it in the scroll area.
         pointer: (i16, i16),
     },
+    /// Every window as a card.
+    Windows {
+        overview: Overview,
+        focus: Focus,
+    },
     /// Click anywhere: pick a cell, then a spot inside it.
     Grid {
         hints: Hints,
@@ -73,15 +80,17 @@ impl Mode {
             Mode::Click { .. } => "click",
             Mode::Scroll { .. } => "scroll",
             Mode::Grid { .. } => "grid",
+            Mode::Windows { .. } => "windows",
         }
     }
 
     fn focus(&self) -> Option<&Focus> {
         match self {
             Mode::Idle => None,
-            Mode::Click { focus, .. } | Mode::Scroll { focus, .. } | Mode::Grid { focus, .. } => {
-                Some(focus)
-            }
+            Mode::Click { focus, .. }
+            | Mode::Scroll { focus, .. }
+            | Mode::Grid { focus, .. }
+            | Mode::Windows { focus, .. } => Some(focus),
         }
     }
 }
@@ -108,6 +117,10 @@ pub struct App {
     modifier_codes: Vec<u8>,
     /// When to show click labels again (click chains).
     chain_at: Option<Instant>,
+    /// Window snapshots for the overview.
+    thumbs: Thumbs,
+    /// When to snapshot the focused window.
+    thumb_at: Option<Instant>,
     running: bool,
 }
 
@@ -162,6 +175,8 @@ impl App {
             store: labels::Store::load(),
             modifier_codes,
             chain_at: None,
+            thumbs: Thumbs::default(),
+            thumb_at: None,
             running: true,
         };
         app.refresh_monitors()?;
@@ -221,7 +236,7 @@ impl App {
     }
 
     fn timeout_ms(&self) -> i32 {
-        let mut next = self.chain_at;
+        let mut next = [self.chain_at, self.thumb_at].into_iter().flatten().min();
         if let Mode::Scroll { scroll, .. } = &self.mode {
             for t in [scroll.next_tick(), scroll.auto_exit_at()].into_iter().flatten() {
                 next = Some(next.map_or(t, |n| n.min(t)));
@@ -242,6 +257,12 @@ impl App {
             if matches!(self.mode, Mode::Idle) {
                 self.start_click(None, false, true);
             }
+        }
+        if let Some(t) = self.thumb_at
+            && now >= t
+        {
+            self.thumb_at = None;
+            self.snapshot_focused();
         }
         if let Mode::Scroll { scroll, .. } = &mut self.mode {
             if let Some((dx, dy)) = scroll.tick(now) {
@@ -338,6 +359,10 @@ impl App {
                 {
                     self.leave_mode();
                 }
+                // Snapshot the newly focused window once it has settled.
+                if self.cfg.windows.thumbnails {
+                    self.thumb_at = Some(Instant::now() + Duration::from_millis(700));
+                }
             }
             Event::MappingNotify(_) => {
                 self.keymap = KeyMap::load(&self.xc)?;
@@ -391,6 +416,21 @@ impl App {
                 }
             },
             Mode::Grid { .. } => self.grid_key(key),
+            Mode::Windows { overview, .. } => match overview.key(key) {
+                Pick::Nothing => {}
+                Pick::Redraw => self.redraw(),
+                Pick::Cancel => self.leave_mode(),
+                Pick::Focus(i) => {
+                    let w = overview.wins[i].clone();
+                    self.leave_mode();
+                    self.go_to(&w, false);
+                }
+                Pick::Bring(i) => {
+                    let w = overview.wins[i].clone();
+                    self.leave_mode();
+                    self.go_to(&w, true);
+                }
+            },
             Mode::Scroll { scroll, .. } => match scroll.key_press(key) {
                 Step::Nothing => {}
                 Step::Redraw => self.redraw(),
@@ -413,6 +453,7 @@ impl App {
             Mode::Click { .. } => Some(Action::Click),
             Mode::Scroll { .. } => Some(Action::Scroll),
             Mode::Grid { .. } => Some(Action::Grid),
+            Mode::Windows { .. } => Some(Action::Windows),
         }
     }
 
@@ -425,7 +466,7 @@ impl App {
             Action::Search => self.start_click(None, true, false),
             Action::Scroll => self.start_scroll(),
             Action::Grid => self.start_grid(None, None),
-            Action::Windows => {}
+            Action::Windows => self.start_windows(),
         }
     }
 
@@ -814,9 +855,143 @@ impl App {
             Mode::Click { hints, .. } => hints.sprites(&mut self.fonts),
             Mode::Scroll { scroll, .. } => scroll.sprites(&mut self.fonts),
             Mode::Grid { hints, .. } => hints.sprites(&mut self.fonts),
+            Mode::Windows { overview, .. } => overview.sprites(&mut self.fonts),
         };
         if let Err(e) = self.overlay.present(&self.xc, &mut self.fonts, &sprites) {
             eprintln!("homing: couldn't draw the labels: {e}");
+        }
+    }
+
+    fn i3(&self) -> Option<i3::I3> {
+        i3::I3::find(self.xc.i3_socket())
+    }
+
+    /// Every window, from i3 or else from the EWMH client list.
+    fn list_windows(&self) -> Vec<Win> {
+        if let Some(i3) = self.i3()
+            && let Ok(ws) = i3.windows()
+        {
+            let ws: Vec<Win> = ws
+                .into_iter()
+                .filter(|w| self.cfg.windows.all_workspaces || w.visible)
+                .map(|w| Win {
+                    xid: w.xid,
+                    con_id: Some(w.con_id),
+                    title: w.title,
+                    class: w.class,
+                    workspace: w.workspace,
+                    focused: w.focused,
+                    urgent: w.urgent,
+                })
+                .collect();
+            return ws;
+        }
+        let active = self.xc.active_window();
+        self.xc
+            .clients()
+            .into_iter()
+            .filter(|&w| self.cfg.windows.all_workspaces || self.xc.window_rect(w).is_some())
+            .map(|w| Win {
+                xid: w,
+                con_id: None,
+                title: self.xc.title(w),
+                class: self.xc.wm_class(w).map(|c| c.1).unwrap_or_default(),
+                workspace: self.xc.desktop_name(w),
+                focused: Some(w) == active,
+                urgent: false,
+            })
+            .collect()
+    }
+
+    /// Keeps a small picture of the focused window for the overview.
+    fn snapshot_focused(&mut self) {
+        if !matches!(self.mode, Mode::Idle) || !self.cfg.windows.thumbnails {
+            return;
+        }
+        if let Some(w) = self.xc.active_window() {
+            self.snapshot(w);
+        }
+    }
+
+    fn snapshot(&mut self, w: Window) {
+        let Some(rect) = self.xc.window_rect(w) else { return };
+        if let Some((data, iw, ih)) = self.xc.capture(rect) {
+            let max = (440.0 * self.scale) as usize;
+            let px = overview::shrink(&data, iw, ih, self.xc.image_lsb_first, max, max);
+            self.thumbs.put(w, px);
+        }
+    }
+
+    fn start_windows(&mut self) {
+        self.leave_mode();
+        let wins = self.list_windows();
+        if wins.is_empty() {
+            return;
+        }
+        let focus = self.focus();
+        if !self.grab_keyboard() {
+            return;
+        }
+        // Fresh pictures of whatever is on screen right now.
+        let xids: Vec<u32> = wins.iter().map(|w| w.xid).collect();
+        self.thumbs.keep_only(&xids);
+        if self.cfg.windows.thumbnails {
+            for &x in &xids {
+                if self.xc.window_rect(x).is_some() {
+                    self.snapshot(x);
+                }
+            }
+        } else {
+            self.thumbs.clear();
+        }
+        let thumbs: Vec<_> = xids.iter().map(|&x| self.thumbs.get(x)).collect();
+        let want = (64.0 * self.scale) as u32;
+        let icons: Vec<_> = xids
+            .iter()
+            .map(|&x| {
+                let xc = &self.xc;
+                self.thumbs.icon(x, || overview::pick_icon(&xc.icon_data(x), want))
+            })
+            .collect();
+        let monitor = x11::monitor_at(&self.monitors, focus.rect.cx(), focus.rect.cy())
+            .map(Monitor::rect)
+            .unwrap_or(focus.rect);
+        let alphabet: Vec<char> = self.cfg.labels.characters.chars().collect();
+        let mut style = self.label_style();
+        style.size = (style.size * 1.1).round();
+        let overview = Overview::new(
+            &mut self.fonts,
+            wins,
+            thumbs,
+            icons,
+            monitor,
+            alphabet,
+            style,
+            self.scale,
+        );
+        self.mode = Mode::Windows { overview, focus };
+        self.redraw();
+    }
+
+    /// Switches to a window, or brings it to the current workspace first.
+    fn go_to(&mut self, w: &Win, bring: bool) {
+        if let (Some(i3), Some(con)) = (self.i3(), w.con_id) {
+            let cmd = match (bring, i3.focused_workspace()) {
+                (true, Some(ws)) => {
+                    format!(
+                        "[con_id={con}] move container to workspace {}; [con_id={con}] focus",
+                        i3::quote(&ws)
+                    )
+                }
+                _ => format!("[con_id={con}] focus"),
+            };
+            if let Err(e) = i3.command(&cmd) {
+                eprintln!("homing: {e}");
+            }
+            return;
+        }
+        if let Err(e) = self.xc.activate(w.xid) {
+            eprintln!("homing: couldn't switch windows: {e}");
         }
     }
 
@@ -892,7 +1067,11 @@ impl App {
                 self.action(Action::Grid);
                 String::new()
             }
-            Cmd::Windows | Cmd::Settings(_) => String::new(),
+            Cmd::Windows => {
+                self.action(Action::Windows);
+                String::new()
+            }
+            Cmd::Settings(_) => String::new(),
             Cmd::Pause => {
                 self.paused = true;
                 self.leave_mode();
