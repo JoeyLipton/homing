@@ -1,0 +1,5 @@
+/target
+
+# makepkg output
+/packaging/arch/*
+!/packaging/arch/PKGBUILD
