@@ -31,6 +31,7 @@ const ACCESSIBLE: &str = "org.a11y.atspi.Accessible";
 const COMPONENT: &str = "org.a11y.atspi.Component";
 const COLLECTION: &str = "org.a11y.atspi.Collection";
 const PROPS: &str = "org.freedesktop.DBus.Properties";
+const TEXT: &str = "org.a11y.atspi.Text";
 
 /// Screen rectangle in root-window pixels.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -591,7 +592,61 @@ impl A11y {
                 elements.push(e);
             }
         }
+        // Terminals built on VTE share the text on screen: label its words,
+        // rather than guessing them from a picture.
+        let terminals: Vec<Obj> = scrollables
+            .iter()
+            .filter(|e| e.role == role::TERMINAL)
+            .map(|e| e.obj.clone())
+            .collect();
+        for t in &terminals {
+            elements.extend(self.terminal_words(t, coord, (dx, dy), clip));
+        }
         Ok(Found { elements: dedupe(elements), scrollables, method, took: start.elapsed() })
+    }
+
+    /// The words on screen in a terminal, each with its box and named by
+    /// itself. Words with no letter or digit in them ($, |, ->) are left
+    /// out: nobody wants to click a prompt.
+    fn terminal_words(
+        &mut self,
+        term: &Obj,
+        coord: u32,
+        (dx, dy): (i32, i32),
+        clip: Rect,
+    ) -> Vec<Element> {
+        const MOST: usize = 1200;
+        let mut w = Writer::new();
+        w.i32(0).i32(-1);
+        let text = match self.conn.call(&term.bus, &term.path, TEXT, "GetText", "ii", &w.buf, ROUND)
+        {
+            Ok(m) => m.arg(0).and_then(Value::str).map(str::to_string).unwrap_or_default(),
+            Err(_) => return Vec::new(),
+        };
+        let words: Vec<(i32, i32, String)> = words_in(&text).into_iter().take(MOST).collect();
+        let serials: Vec<u32> = words
+            .iter()
+            .map(|(start, end, _)| {
+                let mut w = Writer::new();
+                w.i32(*start).i32(*end).u32(coord);
+                self.conn.send(&term.bus, &term.path, TEXT, "GetRangeExtents", "iiu", &w.buf)
+            })
+            .collect();
+        let replies = self.conn.wait_all(&serials, Instant::now() + ROUND * 2);
+        words
+            .into_iter()
+            .zip(replies)
+            .filter_map(|((_, _, word), r)| {
+                let rect = r.ok().as_ref().and_then(rect_of_args)?.offset(dx, dy);
+                let visible = rect.intersect(&clip)?;
+                (visible.w >= 3 && visible.h >= 3).then(|| Element {
+                    obj: term.clone(),
+                    role: 0,
+                    name: word,
+                    rect: visible,
+                })
+            })
+            .collect()
     }
 
     /// Collection.GetMatches with a rule for "visible and clickable or
@@ -798,6 +853,14 @@ fn rect_of_any(m: &dbus::Message) -> Option<Rect> {
     Some(Rect::new(f.first()?.i32()?, f.get(1)?.i32()?, f.get(2)?.i32()?, f.get(3)?.i32()?))
 }
 
+/// A rectangle given as four separate numbers (Text.GetRangeExtents),
+/// rather than one group of four.
+fn rect_of_args(m: &dbus::Message) -> Option<Rect> {
+    let n = |i: usize| m.arg(i).and_then(Value::i32);
+    let r = Rect::new(n(0)?, n(1)?, n(2)?, n(3)?);
+    (r.w > 0 && r.h > 0 && r.w < 1 << 15 && r.h < 1 << 15).then_some(r)
+}
+
 /// The body of `Collection.GetMatches(rule, sortby, count, traverse)`.
 fn match_rule_body(states: &[u32], roles: &[u32]) -> Vec<u8> {
     const ALL: i32 = 1;
@@ -825,6 +888,29 @@ fn match_rule_body(states: &[u32], roles: &[u32]) -> Vec<u8> {
     w.bool(false);
     w.u32(CANONICAL).i32(0).bool(true);
     w.buf
+}
+
+/// The words in `text`: runs of characters without spaces that have a
+/// letter or digit in them, with their start and end, counted in
+/// characters.
+fn words_in(text: &str) -> Vec<(i32, i32, String)> {
+    let mut out = Vec::new();
+    let mut word = String::new();
+    let mut start = 0;
+    for (i, c) in text.chars().chain(std::iter::once(' ')).enumerate() {
+        if c.is_whitespace() {
+            if word.chars().any(char::is_alphanumeric) {
+                out.push((start as i32, i as i32, std::mem::take(&mut word)));
+            }
+            word.clear();
+        } else {
+            if word.is_empty() {
+                start = i;
+            }
+            word.push(c);
+        }
+    }
+    out
 }
 
 /// Drops a container when a child covers almost all of it (a list item
@@ -965,6 +1051,13 @@ mod tests {
         let mut entry = el(0, 0, 196, 30);
         entry.role = role::TEXT;
         assert_eq!(dedupe(vec![combo, entry]).len(), 1);
+    }
+
+    #[test]
+    fn terminal_words_are_counted_in_characters() {
+        let w = words_in("$ ls\nCargo.toml  héllo |  -> src\n");
+        let got: Vec<(i32, i32, &str)> = w.iter().map(|(a, b, s)| (*a, *b, s.as_str())).collect();
+        assert_eq!(got, [(2, 4, "ls"), (5, 15, "Cargo.toml"), (17, 22, "héllo"), (29, 32, "src")]);
     }
 
     #[test]
