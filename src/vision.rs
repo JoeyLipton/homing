@@ -45,7 +45,12 @@ pub fn detect(img: &Gray, p: &Params) -> Vec<Rect> {
     if w < 8 || h < 8 {
         return Vec::new();
     }
-    let edges = edge_map(img);
+    let mut edges = edge_map(img);
+    // Long straight edges are the borders of bars and panels (a status line,
+    // a toolbar), not things to click. Left in, they'd join up with the
+    // words inside them into one huge blob.
+    let long = (40.0 * p.scale).round() as usize;
+    drop_long_runs(&mut edges, w, h, long);
     // Letters in a word are a few pixels apart; words further. Join the
     // first, not the second.
     let gap_x = (5.0 * p.scale).round() as usize;
@@ -92,6 +97,45 @@ fn edge_map(img: &Gray) -> Vec<u8> {
         }
     }
     out
+}
+
+/// Clears horizontal and vertical runs of ones longer than `max`.
+fn drop_long_runs(m: &mut [u8], w: usize, h: usize, max: usize) {
+    let orig = m.to_vec();
+    for y in 0..h {
+        let mut x = 0;
+        while x < w {
+            if orig[y * w + x] == 0 {
+                x += 1;
+                continue;
+            }
+            let start = x;
+            while x < w && orig[y * w + x] == 1 {
+                x += 1;
+            }
+            if x - start > max {
+                m[y * w + start..y * w + x].fill(0);
+            }
+        }
+    }
+    for x in 0..w {
+        let mut y = 0;
+        while y < h {
+            if orig[y * w + x] == 0 {
+                y += 1;
+                continue;
+            }
+            let start = y;
+            while y < h && orig[y * w + x] == 1 {
+                y += 1;
+            }
+            if y - start > max {
+                for yy in start..y {
+                    m[yy * w + x] = 0;
+                }
+            }
+        }
+    }
 }
 
 /// Fills runs of up to `gap` zeros between ones in each row.
@@ -258,6 +302,22 @@ mod tests {
         fill(&mut img, 10, 10, 380, 130, 90); // a big panel
         let found = detect(&img, &Params { scale: 1.0 });
         assert!(found.iter().all(|b| b.h < 100 && b.w < 300), "{found:?}");
+    }
+
+    #[test]
+    fn finds_words_inside_a_coloured_bar() {
+        // A tmux-style status line: a band across the whole picture with two
+        // words in it, close to its top and bottom edges.
+        let mut img = canvas(600, 120);
+        fill(&mut img, 0, 90, 600, 18, 70);
+        for (x, letters) in [(10, 4), (480, 6)] {
+            for i in 0..letters {
+                fill(&mut img, x + i * 9, 93, 6, 12, 230);
+            }
+        }
+        let found = detect(&img, &Params { scale: 1.0 });
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert!(found.iter().all(|b| b.w < 100), "{found:?}");
     }
 
     #[test]
