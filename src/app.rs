@@ -1805,6 +1805,7 @@ impl App {
         };
         serde_json::json!({
             "running": true,
+            "version": crate::version(),
             "paused": self.paused,
             "mode": self.mode.name(),
             "compositor": self.overlay.compositor,

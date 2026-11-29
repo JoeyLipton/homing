@@ -29,7 +29,23 @@ mod x11;
 use std::process::ExitCode;
 use std::time::Instant;
 
+/// "0.1.0 (068bfb1)": the version and the commit it was built from.
+pub fn version() -> String {
+    let build = env!("HOMING_BUILD");
+    if build.is_empty() {
+        env!("CARGO_PKG_VERSION").to_string()
+    } else {
+        format!("{} ({build})", env!("CARGO_PKG_VERSION"))
+    }
+}
+
 fn main() -> ExitCode {
+    // Commands piped into `head` should just stop when it has enough, not
+    // panic on the broken pipe. The daemon ignores SIGPIPE again later.
+    // SAFETY: restoring a signal's default action has no preconditions.
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("-h" | "--help" | "help") => {
@@ -37,7 +53,7 @@ fn main() -> ExitCode {
             return ExitCode::SUCCESS;
         }
         Some("-V" | "--version" | "version") => {
-            println!("homing {}", env!("CARGO_PKG_VERSION"));
+            println!("homing {}", version());
             return ExitCode::SUCCESS;
         }
         Some("daemon") => return daemon(),
@@ -55,13 +71,24 @@ fn main() -> ExitCode {
         eprintln!("homing: {e}");
         return ExitCode::from(2);
     }
-    let request = if line.is_empty() { "settings" } else { line.as_str() };
+    let text_status = args.first().map(String::as_str) == Some("status") && args.len() == 1;
+    let request = if line.is_empty() {
+        "settings"
+    } else if text_status {
+        // Asked as JSON, so the running daemon's build can be checked.
+        "status --json"
+    } else {
+        line.as_str()
+    };
     match ipc::send(request) {
         Ok(reply) => {
             let reply = reply.trim_end();
             if let Some(err) = reply.strip_prefix("error: ") {
                 eprintln!("homing: {err}");
                 return ExitCode::FAILURE;
+            }
+            if text_status {
+                return print_status(reply);
             }
             if !reply.is_empty() && !line.is_empty() {
                 println!("{reply}");
@@ -79,6 +106,22 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// `homing status`: one line for status bars, plus a note when the running
+/// Homing is a different build from this one (installed but not restarted).
+fn print_status(json: &str) -> ExitCode {
+    let v: serde_json::Value = serde_json::from_str(json).unwrap_or_default();
+    let state = if v["paused"].as_bool() == Some(true) { "paused" } else { "running" };
+    println!("{state}, {}", v["mode"].as_str().unwrap_or("idle"));
+    let running = v["version"].as_str().unwrap_or("an older build");
+    if running != version() {
+        eprintln!(
+            "note: the running Homing is {running}, but this is {}. Restart it to use this one: homing quit, then homing",
+            version()
+        );
+    }
+    ExitCode::SUCCESS
 }
 
 fn daemon() -> ExitCode {
