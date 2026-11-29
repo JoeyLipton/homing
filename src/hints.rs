@@ -188,6 +188,11 @@ impl Hints {
         }
     }
 
+    /// (label, name, role name) of every target, for `homing status --json`.
+    pub fn listing(&self) -> Vec<(String, String, &'static str)> {
+        self.targets.iter().map(|t| (t.label.clone(), t.name.clone(), role::name(t.role))).collect()
+    }
+
     /// The search text, while searching.
     pub fn query(&self) -> Option<&str> {
         self.search.as_deref()

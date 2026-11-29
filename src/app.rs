@@ -1745,17 +1745,33 @@ impl App {
 
     fn status(&self, json: bool) -> String {
         let state = if self.paused { "paused" } else { "running" };
-        if json {
-            serde_json::json!({
-                "running": true,
-                "paused": self.paused,
-                "mode": self.mode.name(),
-                "compositor": self.overlay.compositor,
-            })
-            .to_string()
-        } else {
-            format!("{state}, {}", self.mode.name())
+        if !json {
+            return format!("{state}, {}", self.mode.name());
         }
+        let labels: Vec<serde_json::Value> = match &self.mode {
+            Mode::Click { hints, .. } | Mode::Grid { hints, .. } => hints
+                .listing()
+                .into_iter()
+                .map(|(label, name, role)| serde_json::json!({"label": label, "name": name, "role": role}))
+                .collect(),
+            Mode::Windows { overview, .. } => overview
+                .listing()
+                .into_iter()
+                .map(|(label, title)| serde_json::json!({"label": label, "name": title, "role": "window"}))
+                .collect(),
+            _ => Vec::new(),
+        };
+        serde_json::json!({
+            "running": true,
+            "paused": self.paused,
+            "mode": self.mode.name(),
+            "compositor": self.overlay.compositor,
+            "tray": self.tray.docked(),
+            "accessibility": a11y::status().ok().map(|s| s.enabled),
+            "shortcuts_in_use": self.grabs.failed.iter().map(|a| a.label()).collect::<Vec<_>>(),
+            "labels": labels,
+        })
+        .to_string()
     }
 }
 

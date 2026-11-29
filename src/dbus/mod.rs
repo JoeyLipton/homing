@@ -23,6 +23,8 @@ pub enum Error {
     /// The other side answered with a D-Bus error.
     Remote(String),
     Timeout,
+    /// A named call didn't get an answer in time.
+    Slow(String),
     Protocol(String),
 }
 
@@ -32,6 +34,7 @@ impl fmt::Display for Error {
             Error::Io(e) => write!(f, "{e}"),
             Error::Remote(e) => write!(f, "{e}"),
             Error::Timeout => write!(f, "no reply in time"),
+            Error::Slow(what) => write!(f, "{what} didn't answer in time"),
             Error::Protocol(e) => write!(f, "{e}"),
         }
     }
@@ -198,7 +201,10 @@ impl Conn {
         timeout: Duration,
     ) -> Res<Message> {
         let serial = self.send(dest, path, iface, member, sig, body);
-        self.wait(serial, Instant::now() + timeout)
+        self.wait(serial, Instant::now() + timeout).map_err(|e| match e {
+            Error::Timeout => Error::Slow(format!("{member} on {dest}")),
+            e => e,
+        })
     }
 
     /// Waits for the reply to `serial`.

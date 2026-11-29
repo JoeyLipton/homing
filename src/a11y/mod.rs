@@ -146,19 +146,41 @@ pub struct Status {
     pub screen_reader: bool,
 }
 
-/// Reads `org.a11y.Status` from the session bus.
+/// Reads `org.a11y.Status` from the session bus. Older at-spi versions
+/// have no `ScreenReaderEnabled`, so it's read with GetAll and treated as
+/// optional.
 pub fn status() -> dbus::Res<Status> {
     let mut s = Conn::session()?;
-    let t = Duration::from_secs(2);
-    let get = |s: &mut Conn, p: &str| -> dbus::Res<bool> {
-        let body = dbus::prop_get_body("org.a11y.Status", p);
-        let m = s.call("org.a11y.Bus", "/org/a11y/bus", PROPS, "Get", "ss", &body, t)?;
-        Ok(m.arg(0).and_then(Value::bool).unwrap_or(false))
-    };
-    Ok(Status {
-        enabled: get(&mut s, "IsEnabled")?,
-        screen_reader: get(&mut s, "ScreenReaderEnabled")?,
-    })
+    let mut w = Writer::new();
+    w.str("org.a11y.Status");
+    let m = s.call(
+        "org.a11y.Bus",
+        "/org/a11y/bus",
+        PROPS,
+        "GetAll",
+        "s",
+        &w.buf,
+        Duration::from_secs(2),
+    )?;
+    let mut st = Status::default();
+    let mut seen = false;
+    if let Some(Value::Dict(props)) = m.arg(0) {
+        for (k, v) in props {
+            match k.str() {
+                Some("IsEnabled") => {
+                    st.enabled = v.bool().unwrap_or(false);
+                    seen = true;
+                }
+                Some("ScreenReaderEnabled") => st.screen_reader = v.bool().unwrap_or(false),
+                _ => {}
+            }
+        }
+    }
+    if seen {
+        Ok(st)
+    } else {
+        Err(dbus::Error::Protocol("org.a11y.Status has no IsEnabled".into()))
+    }
 }
 
 /// Turns the accessibility flag on or off for the whole session. Apps check
@@ -225,6 +247,9 @@ pub struct A11y {
 
 /// How long one round of calls may take before we give up on an app.
 const ROUND: Duration = Duration::from_millis(700);
+/// The registry is started on demand by the first call, which can take a
+/// moment; it gets longer.
+const REGISTRY_WAIT: Duration = Duration::from_millis(3000);
 
 impl A11y {
     pub fn connect(address: &str) -> dbus::Res<A11y> {
@@ -239,7 +264,8 @@ impl A11y {
 
     /// Every app registered on the bus.
     pub fn apps(&mut self) -> dbus::Res<Vec<Obj>> {
-        let m = self.conn.call(REGISTRY, ROOT, ACCESSIBLE, "GetChildren", "", &[], ROUND)?;
+        let m =
+            self.conn.call(REGISTRY, ROOT, ACCESSIBLE, "GetChildren", "", &[], REGISTRY_WAIT)?;
         Ok(m.arg(0).map(|v| v.items().iter().filter_map(Obj::parse).collect()).unwrap_or_default())
     }
 

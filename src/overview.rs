@@ -258,6 +258,16 @@ impl Overview {
         }
     }
 
+    /// (label, title) of every window, for `homing status --json`.
+    pub fn listing(&self) -> Vec<(String, String)> {
+        self.hints
+            .targets
+            .iter()
+            .zip(&self.wins)
+            .map(|(t, w)| (t.label.clone(), w.title.clone()))
+            .collect()
+    }
+
     pub fn key(&mut self, k: Key) -> Pick {
         match self.hints.key(k) {
             Outcome::Nothing | Outcome::Bump | Outcome::Grid => Pick::Nothing,
