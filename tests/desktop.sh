@@ -22,7 +22,7 @@ if [ -z "${HOMING_TEST_INNER:-}" ]; then
     mkdir -p "$WORK/run" "$WORK/home"
     chmod 700 "$WORK/run"
     exec env -u DISPLAY -u WAYLAND_DISPLAY -u DBUS_SESSION_BUS_ADDRESS -u AT_SPI_BUS_ADDRESS \
-        XDG_RUNTIME_DIR="$WORK/run" HOME="$WORK/home" GIO_USE_VFS=local GIO_USE_VOLUME_MONITOR=unix \
+        XDG_RUNTIME_DIR="$WORK/run" HOME="$WORK/home" TMPDIR="$WORK" GIO_USE_VFS=local GIO_USE_VOLUME_MONITOR=unix \
         HOMING_TEST_WORK="$WORK" HOMING_TEST_INNER=1 \
         dbus-run-session -- "$0" "$@"
 fi
@@ -43,6 +43,7 @@ cleanup() {
     for pid in "${pids[@]}"; do
         kill "$pid" 2>/dev/null || true
     done
+    mountpoint -q "$WORK/run/doc" 2>/dev/null && fusermount3 -u "$WORK/run/doc" 2>/dev/null
     if [ "$status" -ne 0 ]; then
         echo "--- homing log"
         cat "$WORK/homing.log" 2>/dev/null || true

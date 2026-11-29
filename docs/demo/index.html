@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Trail Log</title>
+<style>
+  :root { --ink: #1f2430; --muted: #6b7280; --line: #e5e7eb; --brand: #2f7d5b; --bg: #f6f7f4; }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 15px/1.45 "DejaVu Sans", sans-serif; color: var(--ink); background: var(--bg); }
+  header { display: flex; align-items: center; gap: 22px; padding: 14px 28px; background: #fff; border-bottom: 1px solid var(--line); }
+  .logo { font-weight: 700; font-size: 18px; color: var(--brand); }
+  nav a { color: var(--ink); text-decoration: none; margin-right: 18px; }
+  nav a.on { color: var(--brand); font-weight: 600; }
+  .search { margin-left: auto; display: flex; gap: 8px; }
+  input[type=search] { width: 260px; padding: 8px 12px; border: 1px solid var(--line); border-radius: 8px; font: inherit; }
+  button { font: inherit; padding: 8px 14px; border-radius: 8px; border: 1px solid var(--line); background: #fff; cursor: pointer; }
+  button.primary { background: var(--brand); border-color: var(--brand); color: #fff; }
+  main { display: grid; grid-template-columns: 220px 1fr; gap: 28px; padding: 26px 28px; }
+  aside h3 { font-size: 13px; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); margin: 0 0 10px; }
+  aside label { display: block; margin: 6px 0; }
+  aside select { width: 100%; padding: 6px; border-radius: 8px; border: 1px solid var(--line); font: inherit; margin-top: 4px; }
+  h1 { margin: 0 0 4px; font-size: 24px; }
+  .sub { color: var(--muted); margin: 0 0 18px; }
+  .cards { display: grid; grid-template-columns: repeat(3, 1fr); gap: 18px; }
+  .card { background: #fff; border: 1px solid var(--line); border-radius: 12px; overflow: hidden; }
+  .pic { height: 110px; }
+  .card .body { padding: 12px 14px 14px; }
+  .card h2 { font-size: 16px; margin: 0 0 2px; }
+  .card p { margin: 0 0 12px; color: var(--muted); font-size: 13px; }
+  .card .row { display: flex; gap: 8px; }
+  .card button.saved { background: #e7f3ec; border-color: #b9dcc8; color: var(--brand); }
+  .more { margin-top: 26px; }
+  .more a { color: var(--brand); margin-right: 16px; }
+  footer { padding: 40px 28px 600px; color: var(--muted); font-size: 13px; }
+</style>
+</head>
+<body>
+<header>
+  <span class="logo">Trail Log</span>
+  <nav><a href="#" class="on">Trips</a><a href="#gear">Gear</a><a href="#maps">Maps</a><a href="#friends">Friends</a></nav>
+  <div class="search"><input type="search" placeholder="Search trips"><button>Search</button><button class="primary">New trip</button></div>
+</header>
+<main>
+  <aside>
+    <h3>Filter</h3>
+    <label><input type="checkbox" checked> Day hikes</label>
+    <label><input type="checkbox"> Overnight</label>
+    <label><input type="checkbox" checked> Dog friendly</label>
+    <label><input type="checkbox"> Near water</label>
+    <h3 style="margin-top:18px">Sort by</h3>
+    <select><option>Distance</option><option>Elevation</option><option>Newest</option></select>
+  </aside>
+  <section>
+    <h1>Your trips</h1>
+    <p class="sub">Six saved routes · 74 km walked this season</p>
+    <div class="cards" id="cards"></div>
+    <div class="more"><a href="#a">Show older trips</a><a href="#b">Export as GPX</a><a href="#c">Share a list</a></div>
+  </section>
+</main>
+<footer>Trail Log is a made-up app for the Homing demo.</footer>
+<script>
+  const trips = [
+    ["Ridge Loop", "9.2 km · 410 m up", "#9cc5a1,#5f8f6b"],
+    ["Cedar Falls", "5.6 km · 180 m up", "#a7c7e7,#5b86b0"],
+    ["Fox Hollow", "12.8 km · 620 m up", "#e8c39e,#b5835a"],
+    ["Lantern Lake", "7.1 km · 240 m up", "#b9d7ea,#6a9cc0"],
+    ["Old Mill Path", "4.3 km · 90 m up", "#d9c7e8,#8f75b0"],
+    ["Summit Trail", "15.4 km · 980 m up", "#f0d9a0,#c49a4a"],
+  ];
+  const cards = document.getElementById("cards");
+  for (const [name, info, colors] of trips) {
+    const c = document.createElement("div");
+    c.className = "card";
+    c.innerHTML = `<div class="pic" style="background:linear-gradient(135deg,${colors})"></div>
+      <div class="body"><h2>${name}</h2><p>${info}</p>
+      <div class="row"><button class="save">Save</button><button>Details</button><button>Map</button></div></div>`;
+    cards.appendChild(c);
+  }
+  document.addEventListener("click", e => {
+    if (e.target.classList.contains("save")) {
+      e.target.classList.toggle("saved");
+      e.target.textContent = e.target.classList.contains("saved") ? "Saved ✓" : "Save";
+    }
+  });
+</script>
+</body>
+</html>

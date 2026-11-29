@@ -478,18 +478,23 @@ fn place_labels(fonts: &mut Fonts, targets: &mut [Target], style: &LabelStyle, b
         let (w, h) = scene::label_size(fonts, &t.label, style);
         let r = t.rect;
         // Icons get the label in the middle. Short text (a link, a word)
-        // gets it hanging off its left end, so the text stays readable.
-        // Wide things (fields, rows) get it just inside their left edge.
-        let iconish = r.w * 10 <= r.h * 16 && r.w < w * 3;
-        let small = r.w < w * 2 + 8 || r.h < h;
-        let mut x = if iconish {
-            r.cx() - w / 2
-        } else if small {
-            r.x - w * 3 / 4
+        // gets it just to its left, and taller things (buttons, fields,
+        // rows) get it on their top-left corner, over the padding, so the
+        // text stays readable either way.
+        let iconish = r.w * 4 <= r.h * 5 && r.w < w * 3;
+        let short = r.h * 2 < h * 3;
+        let (mut x, mut y) = if iconish {
+            (r.cx() - w / 2, r.cy() - h / 2)
+        } else if short && t.role == 0 {
+            // Words found in a picture sit close together (a terminal), so
+            // the label straddles the start of the word instead.
+            (r.x - w / 2, r.cy() - h / 2)
+        } else if short {
+            (r.x - w + 3, r.cy() - h / 2)
         } else {
-            r.x + 2.min(r.w - w).max(0)
+            (r.x - w / 3, r.y - h / 3)
         };
-        let mut y = r.cy() - h / 2;
+        let small = iconish || short;
         let mut cand = Rect::new(x, y, w, h);
         // Slide right (within the element), then down, to dodge earlier labels.
         for _ in 0..6 {
