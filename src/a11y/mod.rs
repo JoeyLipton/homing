@@ -822,9 +822,15 @@ fn match_rule_body(states: &[u32], roles: &[u32]) -> Vec<u8> {
 
 /// Drops a container when a child covers almost all of it (a list item
 /// wrapping a link, a cell wrapping a button): one label is enough.
+///
+/// A drop-down you can also type into is the exception: the text box fills
+/// most of it, but the arrow beside it opens the list, and apps don't
+/// report the arrow on its own. The drop-down stays, cut down to the part
+/// the text box leaves (the arrow), so each gets a label.
 pub fn dedupe(mut els: Vec<Element>) -> Vec<Element> {
     let n = els.len();
     let mut drop = vec![false; n];
+    let mut arrows: Vec<(usize, Rect)> = Vec::new();
     // Sort by area so containers come after what they contain.
     let mut order: Vec<usize> = (0..n).collect();
     order.sort_by_key(|&i| els[i].rect.area());
@@ -843,9 +849,19 @@ pub fn dedupe(mut els: Vec<Element>) -> Vec<Element> {
             let Some(i) = small.intersect(big) else { continue };
             // Nearly the same box.
             if i.area() * 10 >= big.area() * 8 {
-                drop[b] = true;
+                if els[b].role == role::COMBO_BOX
+                    && role::is_text_input(els[a].role)
+                    && let Some(arrow) = beside(big, small)
+                {
+                    arrows.push((b, arrow));
+                } else {
+                    drop[b] = true;
+                }
             }
         }
+    }
+    for (b, arrow) in arrows {
+        els[b].rect = arrow;
     }
     let mut i = 0;
     els.retain(|_| {
@@ -854,6 +870,20 @@ pub fn dedupe(mut els: Vec<Element>) -> Vec<Element> {
         keep
     });
     els
+}
+
+/// The part of `outer` to the right (or left) of `inner`, if it's wide
+/// enough to be a button.
+fn beside(outer: &Rect, inner: &Rect) -> Option<Rect> {
+    let right = outer.right() - inner.right();
+    let left = inner.x - outer.x;
+    if right >= 8 && right >= left {
+        Some(Rect::new(inner.right(), outer.y, right, outer.h))
+    } else if left >= 8 {
+        Some(Rect::new(outer.x, outer.y, left, outer.h))
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]
@@ -905,6 +935,29 @@ mod tests {
             rects,
             [Rect::new(1, 1, 98, 18), Rect::new(0, 30, 300, 40), Rect::new(5, 35, 30, 30)]
         );
+    }
+
+    #[test]
+    fn a_drop_down_you_can_type_into_keeps_its_arrow() {
+        let mut combo = el(576, 312, 250, 34);
+        combo.role = role::COMBO_BOX;
+        let mut entry = el(576, 312, 214, 34);
+        entry.role = role::TEXT;
+        let out = dedupe(vec![combo, entry]);
+        let rects: Vec<(u32, Rect)> = out.iter().map(|e| (e.role, e.rect)).collect();
+        assert_eq!(
+            rects,
+            [
+                (role::COMBO_BOX, Rect::new(790, 312, 36, 34)),
+                (role::TEXT, Rect::new(576, 312, 214, 34))
+            ]
+        );
+        // A text box that fills it all leaves nothing to click: one label.
+        let mut combo = el(0, 0, 200, 30);
+        combo.role = role::COMBO_BOX;
+        let mut entry = el(0, 0, 196, 30);
+        entry.role = role::TEXT;
+        assert_eq!(dedupe(vec![combo, entry]).len(), 1);
     }
 
     #[test]
