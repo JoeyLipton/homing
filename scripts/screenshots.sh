@@ -124,10 +124,10 @@ say "click mode"
 "$HOMING" click
 wait_until 10 has_labels
 sleep 0.6
-shot -crop ${W}x$((H - 20))+0+0 "$OUT/click.png"
+shot -crop ${W}x${H}+0+0 "$OUT/click.png"
 xdotool type --delay 120 "/save"
 sleep 0.6
-shot -crop ${W}x$((H - 20))+0+0 "$OUT/search.png"
+shot -crop ${W}x${H}+0+0 "$OUT/search.png"
 xdotool key Escape
 wait_until 5 mode_is idle
 
@@ -135,7 +135,7 @@ say "scroll mode"
 "$HOMING" scroll
 wait_until 5 mode_is scroll
 sleep 0.5
-shot -crop ${W}x$((H - 20))+0+0 "$OUT/scroll.png"
+shot -crop ${W}x${H}+0+0 "$OUT/scroll.png"
 xdotool key Escape
 wait_until 5 mode_is idle
 
@@ -161,7 +161,7 @@ sleep 1.5
 "$HOMING" click
 wait_until 10 has_labels
 sleep 0.5
-shot -crop ${W}x$((H - 20))+0+0 "$OUT/terminal.png"
+shot -crop ${W}x${H}+0+0 "$OUT/terminal.png"
 xdotool key Escape
 wait_until 5 mode_is idle
 
@@ -179,7 +179,7 @@ sleep 1.5
 "$HOMING" windows
 wait_until 5 has_labels
 sleep 0.8
-shot -crop ${W}x$((H - 20))+0+0 "$OUT/windows.png"
+shot -crop ${W}x${H}+0+0 "$OUT/windows.png"
 xdotool key Escape
 wait_until 5 mode_is idle
 
@@ -195,7 +195,7 @@ i3c '[title="^Homing Settings$"] kill'
 say "demo"
 i3c '[class="firefox"] focus'
 sleep 1
-ffmpeg -loglevel error -y -f x11grab -framerate 15 -video_size ${W}x$((H - 20)) -i "$DISPLAY" \
+ffmpeg -loglevel error -y -f x11grab -framerate 15 -video_size ${W}x${H} -i "$DISPLAY" \
     -t 12 "$WORK/demo.mp4" &
 rec=$!
 sleep 1
@@ -220,5 +220,5 @@ ffmpeg -loglevel error -y -i "$WORK/demo.mp4" \
     -vf "fps=12,scale=960:-1:flags=lanczos,split[a][b];[a]palettegen=max_colors=128[p];[b][p]paletteuse=dither=bayer:bayer_scale=4" \
     "$OUT/demo.gif"
 
-for f in "$OUT"/*.png; do magick "$f" -strip "$f"; done
+for f in click search scroll terminal windows settings; do magick "$OUT/$f.png" -strip "$OUT/$f.png"; done
 say "done: $(cd "$OUT" && ls *.png *.gif | tr '\n' ' ')"
