@@ -67,11 +67,10 @@ pub struct Hints {
     search: Option<String>,
     selected: usize,
     style: LabelStyle,
-    /// The focused window, for placing the hint bar.
-    pub window: Rect,
     hide_until_typed: bool,
     hint_size: f32,
     grid: bool,
+    hint_area: Rect,
 }
 
 pub struct Setup {
@@ -85,6 +84,8 @@ pub struct Setup {
     pub grid: bool,
     /// Labels are kept inside this (the whole screen).
     pub bounds: Rect,
+    /// Where the hint bar goes: the usable part of the screen.
+    pub hint_area: Rect,
 }
 
 impl Hints {
@@ -105,7 +106,7 @@ impl Hints {
                 t.label_rect = Rect::new(t.rect.cx() - w / 2, t.rect.cy() - h / 2, w, h);
             }
         } else {
-            place_labels(fonts, &mut targets, &s.style, s.bounds);
+            place_labels(fonts, &mut targets, &s.style, s.window, s.bounds);
         }
         let hint_size = (s.style.size * 0.95).round();
         Hints {
@@ -117,10 +118,10 @@ impl Hints {
             search: s.start_in_search.then(String::new),
             selected: 0,
             style: s.style,
-            window: s.window,
             hide_until_typed: s.hide_until_typed,
             hint_size,
             grid: s.grid,
+            hint_area: s.hint_area,
         }
     }
 
@@ -422,17 +423,38 @@ impl Hints {
         out
     }
 
+    /// The hint bar, out of the way of the labels on screen.
     fn hint_bar(&self, fonts: &mut Fonts, parts: Vec<HintPart>) -> Sprite {
-        hint_bar(fonts, self.window, parts, self.hint_size)
+        let avoid: Vec<Rect> = self
+            .showing()
+            .into_iter()
+            .flat_map(|(i, _)| [self.targets[i].label_rect, self.targets[i].rect])
+            .collect();
+        let avoid = if self.grid { &[][..] } else { &avoid[..] };
+        hint_bar(fonts, self.hint_area, parts, self.hint_size, avoid)
     }
 }
 
-/// The hint bar, centred near the bottom of `area`.
-pub fn hint_bar(fonts: &mut Fonts, area: Rect, parts: Vec<HintPart>, size: f32) -> Sprite {
+/// The hint bar, centred at the very bottom of `area` (the monitor), where
+/// it sits over i3bar or similar rather than over a window. If it would
+/// cover something in `avoid` there, it goes to the top instead, unless
+/// that's no better.
+pub fn hint_bar(
+    fonts: &mut Fonts,
+    area: Rect,
+    parts: Vec<HintPart>,
+    size: f32,
+    avoid: &[Rect],
+) -> Sprite {
     let w = scene::hint_width(fonts, &parts, size).ceil() as i32;
-    let h = (size * 2.4).round() as i32;
+    let h = (size * 2.0).round() as i32;
     let w = w.min(area.w - 20).max(h);
-    let rect = Rect::new(area.cx() - w / 2, area.bottom() - h - (size * 1.6) as i32, w, h);
+    let margin = 1;
+    let x = area.cx() - w / 2;
+    let bottom = Rect::new(x, area.bottom() - h - margin, w, h);
+    let top = Rect::new(x, area.y + margin, w, h);
+    let hits = |r: &Rect| avoid.iter().filter(|a| a.intersect(r).is_some()).count();
+    let rect = if hits(&bottom) > 0 && hits(&top) < hits(&bottom) { top } else { bottom };
     Sprite { rect, kind: Kind::Hint { parts, size } }
 }
 
@@ -470,43 +492,116 @@ fn split(area: Rect, cols: i32, rows: i32) -> Vec<Rect> {
     out
 }
 
-/// Decides where each label goes: centred on small things, at the left of
-/// wide ones, nudged so labels don't cover each other.
-fn place_labels(fonts: &mut Fonts, targets: &mut [Target], style: &LabelStyle, bounds: Rect) {
+/// Decides where each label goes, so it covers as little as possible.
+///
+/// Each kind of target has a few spots to try, in order of preference:
+///
+/// - icons: below, above, left, right;
+/// - short text (a link): left, above, below;
+/// - words found in a picture (a terminal): across the start of the word,
+///   or above it on the bottom row;
+/// - bigger things (buttons, fields, rows): the top-left corner, over the
+///   padding.
+///
+/// The first spot that stays inside what the target sits in (the window,
+/// or the screen for things like tray icons) and covers the least of the
+/// targets (its own included) and labels wins. So an icon on the bottom row of a window
+/// or in a bar at the bottom of the screen gets its label above, and one in
+/// a column of checkboxes gets it to the side.
+fn place_labels(
+    fonts: &mut Fonts,
+    targets: &mut [Target],
+    style: &LabelStyle,
+    window: Rect,
+    bounds: Rect,
+) {
+    const GAP: i32 = 1;
+    let rects: Vec<Rect> = targets.iter().map(|t| t.rect).collect();
     let mut placed: Vec<Rect> = Vec::with_capacity(targets.len());
     for t in targets.iter_mut() {
         let (w, h) = scene::label_size(fonts, &t.label, style);
         let r = t.rect;
-        // Icons get the label in the middle. Short text (a link, a word)
-        // gets it just to its left, and taller things (buttons, fields,
-        // rows) get it on their top-left corner, over the padding, so the
-        // text stays readable either way.
+        let inside = window.intersect(&r).is_some_and(|i| i.area() * 2 >= r.area());
+        let area = if inside { window } else { bounds };
         let iconish = r.w * 4 <= r.h * 5 && r.w < w * 3;
         let short = r.h * 2 < h * 3;
-        let (mut x, mut y) = if iconish {
-            (r.cx() - w / 2, r.cy() - h / 2)
+        let below = (r.cx() - w / 2, r.bottom() + GAP);
+        let above_mid = (r.cx() - w / 2, r.y - h - GAP);
+        let left = (r.x - w - GAP, r.cy() - h / 2);
+        let right = (r.right() + GAP, r.cy() - h / 2);
+        let above_start = (r.x, r.y - h - GAP);
+        let below_start = (r.x, r.bottom() + GAP);
+        let spots: Vec<(i32, i32)> = if iconish {
+            vec![below, above_mid, left, right]
         } else if short && t.role == 0 {
-            // Words found in a picture sit close together (a terminal), so
-            // the label straddles the start of the word instead.
-            (r.x - w / 2, r.cy() - h / 2)
+            // Words found in a picture sit close together (a terminal): the
+            // label straddles the start of the word.
+            vec![(r.x - w / 2, r.cy() - h / 2), above_start]
         } else if short {
-            (r.x - w + 3, r.cy() - h / 2)
+            vec![(r.x - w + 3, r.cy() - h / 2), above_start, below_start]
         } else {
-            (r.x - w / 3, r.y - h / 3)
+            vec![(r.x - w / 3, r.y - h / 3)]
         };
-        let small = iconish || short;
+        // How bad a spot is: pixels of other targets and labels it covers,
+        // and a lot more if it leaves the area.
+        // Spots that poke out sideways (a word at the window's left edge)
+        // slide back in rather than being ruled out.
+        let spots: Vec<(i32, i32)> = spots
+            .into_iter()
+            .map(|(x, y)| (x.clamp(area.x, (area.right() - w).max(area.x)), y))
+            .collect();
+        let cost = |(x, y): (i32, i32)| -> i64 {
+            let c = Rect::new(x, y, w, h);
+            let mut cost = 0;
+            if !area.contains(&c) {
+                cost += 1 << 30;
+            }
+            // Covering the target's own text counts too, so a word on the
+            // bottom row gets its label above rather than across itself.
+            for o in &rects {
+                if let Some(hit) = c.intersect(o) {
+                    cost += hit.area();
+                }
+            }
+            for p in &placed {
+                if let Some(hit) = c.intersect(p) {
+                    cost += hit.area() * 8;
+                }
+            }
+            cost
+        };
+        let mut best = spots[0];
+        let mut best_cost = cost(best);
+        for &s in &spots[1..] {
+            let c = cost(s);
+            if c < best_cost {
+                best = s;
+                best_cost = c;
+            }
+        }
+        let (mut x, mut y) = best;
+        // Above the target (fully), so nudges should go further up.
+        let up = best.1 + h <= r.y;
         let mut cand = Rect::new(x, y, w, h);
-        // Slide right (within the element), then down, to dodge earlier labels.
+        // Still mostly on top of an earlier label: slide along, away from the
+        // target. A sliver of overlap is fine and not worth moving for.
         for _ in 0..6 {
-            let Some(hit) = placed.iter().find(|p| p.intersect(&cand).is_some()) else { break };
-            if hit.right() + 2 + w <= r.right().max(hit.right() + w + 2) && !small {
+            let Some(hit) = placed
+                .iter()
+                .find(|p| p.intersect(&cand).is_some_and(|i| i.area() * 4 > cand.area()))
+            else {
+                break;
+            };
+            if !(iconish || short) && hit.right() + 2 + w <= r.right().max(hit.right() + w + 2) {
                 x = hit.right() + 2;
+            } else if up {
+                y = hit.y - h - GAP;
             } else {
-                y = hit.bottom() + 1;
+                y = hit.bottom() + GAP;
             }
             cand = Rect::new(x, y, w, h);
         }
-        // Keep it on screen, inside the window.
+        // Keep it on screen.
         let x = cand.x.clamp(bounds.x, (bounds.right() - w).max(bounds.x));
         let y = cand.y.clamp(bounds.y, (bounds.bottom() - h).max(bounds.y));
         t.label_rect = Rect::new(x, y, w, h);
@@ -583,8 +678,98 @@ mod tests {
             start_in_search: false,
             grid: false,
             bounds: Rect::new(0, 0, 800, 600),
+            hint_area: Rect::new(0, 0, 800, 600),
         };
         Hints::new(&mut fonts, ts, labels, setup)
+    }
+
+    fn icon(x: i32, y: i32) -> Target {
+        Target {
+            rect: Rect::new(x, y, 24, 24),
+            name: String::new(),
+            role: role::PUSH_BUTTON,
+            label: "as".into(),
+            label_rect: Rect::default(),
+        }
+    }
+
+    fn place(ts: &mut [Target], window: Rect, screen: Rect) {
+        let style = LabelStyle { theme: Theme::Dark, size: 13.0 };
+        place_labels(&mut Fonts::new(), ts, &style, window, screen);
+    }
+
+    #[test]
+    fn icon_labels_go_below_unless_theres_no_room() {
+        let window = Rect::new(0, 0, 800, 600);
+        let screen = Rect::new(0, 0, 800, 630);
+        // A toolbar icon, a status line icon at the window's bottom, and a
+        // tray icon in a bar below the window.
+        let mut ts = [icon(100, 10), icon(100, 574), icon(700, 604)];
+        place(&mut ts, window, screen);
+        let [top, bottom, tray] = &ts;
+        assert!(top.label_rect.y >= top.rect.bottom(), "below: {:?}", top.label_rect);
+        assert_eq!(top.label_rect.cx(), top.rect.cx(), "centred under it");
+        assert!(bottom.label_rect.bottom() <= bottom.rect.y, "above: {:?}", bottom.label_rect);
+        assert!(tray.label_rect.bottom() <= tray.rect.y, "above the tray: {:?}", tray.label_rect);
+        for t in &ts {
+            assert!(
+                t.label_rect.intersect(&t.rect).is_none(),
+                "covers the icon: {:?}",
+                t.label_rect
+            );
+        }
+    }
+
+    #[test]
+    fn checkboxes_in_a_column_get_labels_beside_them() {
+        let window = Rect::new(0, 0, 800, 600);
+        let mut ts: Vec<Target> = (0..4).map(|i| icon(60, 100 + i * 26)).collect();
+        place(&mut ts, window, window);
+        for (i, t) in ts.iter().enumerate() {
+            for (j, o) in ts.iter().enumerate() {
+                if i != j {
+                    assert!(
+                        t.label_rect.intersect(&o.rect).is_none(),
+                        "label {i} covers checkbox {j}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn words_at_the_left_edge_keep_their_own_labels() {
+        // Two terminal lines starting at the window's edge.
+        let window = Rect::new(0, 20, 800, 600);
+        let word = |y: i32, label: &str| Target {
+            rect: Rect::new(2, y, 40, 16),
+            name: String::new(),
+            role: 0,
+            label: label.into(),
+            label_rect: Rect::default(),
+        };
+        let mut ts = [word(24, "a"), word(42, "s")];
+        place(&mut ts, window, Rect::new(0, 0, 800, 640));
+        assert!(window.contains(&ts[0].label_rect) && window.contains(&ts[1].label_rect), "{ts:?}");
+        // Next to each other, at most touching: neither hides the other.
+        let overlap = ts[0].label_rect.intersect(&ts[1].label_rect).map_or(0, |i| i.area());
+        assert!(overlap * 4 <= ts[0].label_rect.area(), "labels overlap: {ts:?}");
+        assert!(ts[1].label_rect.y > ts[0].label_rect.y, "in line order: {ts:?}");
+    }
+
+    #[test]
+    fn the_hint_bar_dodges_labels() {
+        let mut fonts = Fonts::new();
+        let area = Rect::new(0, 0, 1000, 800);
+        let parts = || vec![HintPart::Text("Type a label".into())];
+        let free = hint_bar(&mut fonts, area, parts(), 12.0, &[]);
+        assert!(free.rect.bottom() > 700, "at the bottom: {:?}", free.rect);
+        let under = [Rect::new(450, 760, 100, 30)];
+        let moved = hint_bar(&mut fonts, area, parts(), 12.0, &under);
+        assert!(moved.rect.y < 100, "moved to the top: {:?}", moved.rect);
+        // Something in the way at both ends: stays at the bottom.
+        let both = [Rect::new(0, 0, 1000, 50), Rect::new(0, 750, 1000, 50)];
+        assert!(hint_bar(&mut fonts, area, parts(), 12.0, &both).rect.bottom() > 700);
     }
 
     #[test]

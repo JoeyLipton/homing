@@ -245,6 +245,7 @@ impl Overview {
             start_in_search: false,
             grid: true,
             bounds: monitor,
+            hint_area: monitor,
         };
         let hints = Hints::new(fonts, targets, labels, setup);
         Overview {
@@ -322,7 +323,7 @@ impl Overview {
                 HintPart::Key("Esc".into()),
             ],
         };
-        out.push(hints::hint_bar(fonts, self.monitor, parts, self.hint_size));
+        out.push(hints::hint_bar(fonts, self.monitor, parts, self.hint_size, &[]));
         out
     }
 }

@@ -884,9 +884,11 @@ impl App {
             .unwrap_or_default();
         let pointer = self.xc.pointer();
         let hint = (self.cfg.labels.size * self.scale * 0.95).round();
+        let hint_area = self.hint_area(focus.rect);
         let scroll = ScrollMode::new(
             areas,
             focus.rect,
+            hint_area,
             (pointer.0 as i32, pointer.1 as i32),
             self.cfg.scroll.clone(),
             self.scale,
@@ -952,10 +954,17 @@ impl App {
             start_in_search: search,
             grid: false,
             bounds: self.screen(),
+            hint_area: self.hint_area(focus.rect),
         };
         let hints = Hints::new(&mut self.fonts, targets, labels, setup);
         self.mode = Mode::Click { hints, focus, chain };
         self.redraw();
+    }
+
+    /// Where the hint bar goes for a window: the bottom of its monitor,
+    /// over a bar at the bottom rather than over the window.
+    fn hint_area(&self, rect: Rect) -> Rect {
+        x11::monitor_at(&self.monitors, rect.cx(), rect.cy()).map(Monitor::rect).unwrap_or(rect)
     }
 
     /// The whole screen, all monitors.
@@ -1074,6 +1083,7 @@ impl App {
             start_in_search: false,
             grid: true,
             bounds: self.screen(),
+            hint_area: self.hint_area(focus.rect),
         };
         Hints::new(&mut self.fonts, targets, labels, setup)
     }

@@ -69,7 +69,8 @@ pub struct ScrollMode {
     pending_g: bool,
     pub last_key: Instant,
     cfg: ScrollCfg,
-    window: Rect,
+    /// Where the hint bar goes: the usable part of the screen.
+    hint_area: Rect,
     /// Roughly how far one wheel click scrolls, in pixels.
     click_px: f32,
     hint_size: f32,
@@ -79,6 +80,7 @@ impl ScrollMode {
     pub fn new(
         mut areas: Vec<Rect>,
         window: Rect,
+        hint_area: Rect,
         pointer: (i32, i32),
         cfg: ScrollCfg,
         scale: f32,
@@ -105,7 +107,7 @@ impl ScrollMode {
             pending_g: false,
             last_key: Instant::now(),
             cfg,
-            window,
+            hint_area,
             click_px: 50.0 * scale,
             hint_size,
         }
@@ -282,7 +284,7 @@ impl ScrollMode {
             parts.push(HintPart::Text("area".into()));
         }
         parts.push(HintPart::Key("Esc".into()));
-        out.push(hints::hint_bar(fonts, self.window, parts, self.hint_size));
+        out.push(hints::hint_bar(fonts, self.hint_area, parts, self.hint_size, &[]));
         out
     }
 }
@@ -332,6 +334,7 @@ mod tests {
         ];
         ScrollMode::new(
             areas,
+            Rect::new(0, 0, 800, 900),
             Rect::new(0, 0, 800, 900),
             (400, 500),
             ScrollCfg::default(),
