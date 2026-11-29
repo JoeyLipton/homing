@@ -358,6 +358,94 @@ fn has_flag(pid: u32) -> bool {
         .unwrap_or(false)
 }
 
+/// How Homing sees one open window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WinState {
+    /// This many things to click.
+    Ok(usize),
+    /// On the bus, but on a workspace that isn't showing.
+    Hidden,
+    /// Not on the accessibility bus: started before accessibility was on.
+    NotOnBus,
+    /// Built on Chromium and started without the flag.
+    NeedsFlag,
+    /// On the bus but showing nothing (Homing falls back to the picture).
+    NoButtons,
+}
+
+#[derive(Debug, Clone)]
+pub struct WinReport {
+    pub class: String,
+    pub state: WinState,
+}
+
+/// Checks every open window.
+pub fn report(xc: &Xc, bus: &mut A11y) -> Vec<WinReport> {
+    let mut out: Vec<WinReport> = Vec::new();
+    for w in xc.clients() {
+        let Some((_, class)) = xc.wm_class(w) else { continue };
+        if class.eq_ignore_ascii_case("homing") {
+            continue;
+        }
+        let pid = xc.pid(w);
+        // Windows on hidden workspaces are unmapped and show nothing, so
+        // there's nothing to count for them.
+        let visible = xc.window_rect(w);
+        let info = WindowInfo { pid, title: xc.title(w), rect: visible.unwrap_or_default() };
+        let found = bus.find_frame(&info).ok().flatten();
+        let state = match found {
+            None => WinState::NotOnBus,
+            Some(frame) => {
+                let unflagged = bus.is_chromium(&frame.bus) && !pid.is_some_and(has_flag);
+                if visible.is_none() {
+                    if unflagged { WinState::NeedsFlag } else { WinState::Hidden }
+                } else {
+                    let n = bus.collect(&frame, &info).map(|f| f.elements.len()).unwrap_or(0);
+                    match (n, unflagged) {
+                        (0, true) => WinState::NeedsFlag,
+                        (0, false) => WinState::NoButtons,
+                        (n, _) => WinState::Ok(n),
+                    }
+                }
+            }
+        };
+        out.push(WinReport { class, state });
+    }
+    out
+}
+
+/// Chromium-based apps that `apply` would set up.
+pub fn pending() -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for (n, _, _) in plan() {
+        // All the versioned Electrons count as one.
+        let n = if n.starts_with("Electron apps") { "Electron apps".to_string() } else { n };
+        if !names.contains(&n) {
+            names.push(n);
+        }
+    }
+    names
+}
+
+/// Adds the flag for every installed Chromium-based app. Returns how many
+/// files were written.
+pub fn apply() -> Result<usize, String> {
+    let mut n = 0;
+    for (name, path, text) in plan() {
+        path.parent()
+            .map_or(Ok(()), std::fs::create_dir_all)
+            .and_then(|()| std::fs::write(&path, text))
+            .map_err(|e| format!("{name}: {e}"))?;
+        n += 1;
+    }
+    Ok(n)
+}
+
+/// Takes the flag out again. Returns how many files were changed.
+pub fn undo_all() -> usize {
+    undo().len()
+}
+
 pub fn check() -> ExitCode {
     let mut ok = true;
     let xc = match Xc::connect() {
@@ -418,54 +506,21 @@ pub fn check() -> ExitCode {
     };
 
     println!("\nOpen windows:");
-    let mut need_restart = false;
-    let mut need_flag = false;
-    for w in xc.clients() {
-        let Some((_, class)) = xc.wm_class(w) else { continue };
-        if class.eq_ignore_ascii_case("homing") {
-            continue;
-        }
-        let pid = xc.pid(w);
-        let title = xc.title(w);
-        // Windows on hidden workspaces are unmapped and show nothing, so
-        // there's nothing to count for them.
-        let visible = xc.window_rect(w);
-        let info = WindowInfo { pid, title, rect: visible.unwrap_or_default() };
-        let found = bus.find_frame(&info).ok().flatten();
-        let ignored = if cfg.ignores(&class) { " (ignored in settings)" } else { "" };
-        match found {
-            None => {
-                need_restart = true;
-                println!("  ✗ {class:<22} not on the accessibility bus: restart it{ignored}");
+    let rows = report(&xc, &mut bus);
+    let need_restart = rows.iter().any(|r| r.state == WinState::NotOnBus);
+    let need_flag = rows.iter().any(|r| r.state == WinState::NeedsFlag);
+    for r in &rows {
+        let ignored = if cfg.ignores(&r.class) { " (ignored in settings)" } else { "" };
+        let (mark, text) = match r.state {
+            WinState::Ok(n) => ("✓", format!("{n} things to click")),
+            WinState::Hidden => ("✓", "on the bus (on another workspace)".into()),
+            WinState::NotOnBus => ("✗", "not on the accessibility bus: restart it".into()),
+            WinState::NeedsFlag => ("!", format!("built on Chromium and started without {FLAG}")),
+            WinState::NoButtons => {
+                ("!", "shows no buttons (Homing will look at the picture instead)".into())
             }
-            Some(frame) if visible.is_none() => {
-                let chromium = bus.is_chromium(&frame.bus);
-                if chromium && !pid.is_some_and(has_flag) {
-                    need_flag = true;
-                    println!(
-                        "  ! {class:<22} built on Chromium and started without {FLAG}{ignored}"
-                    );
-                } else {
-                    println!("  ✓ {class:<22} on the bus (on another workspace){ignored}");
-                }
-            }
-            Some(frame) => {
-                let n = bus.collect(&frame, &info).map(|f| f.elements.len()).unwrap_or(0);
-                let chromium = bus.is_chromium(&frame.bus);
-                if n == 0 && chromium && !pid.is_some_and(has_flag) {
-                    need_flag = true;
-                    println!(
-                        "  ! {class:<22} built on Chromium and started without {FLAG}{ignored}"
-                    );
-                } else if n == 0 {
-                    println!(
-                        "  ! {class:<22} shows no buttons (Homing will look at the picture instead){ignored}"
-                    );
-                } else {
-                    println!("  ✓ {class:<22} {n} things to click{ignored}");
-                }
-            }
-        }
+        };
+        println!("  {mark} {:<22} {text}{ignored}", r.class);
     }
     if need_flag {
         println!("\nRun `homing setup` to add {FLAG} to Chromium-based apps, then restart them.");

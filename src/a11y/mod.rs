@@ -89,7 +89,7 @@ pub struct Obj {
 }
 
 impl Obj {
-    fn from_value(v: &Value) -> Option<Obj> {
+    fn parse(v: &Value) -> Option<Obj> {
         let f = v.items();
         let (bus, path) = (f.first()?.str()?, f.get(1)?.str()?);
         (path != NULL_PATH && !bus.is_empty())
@@ -240,9 +240,7 @@ impl A11y {
     /// Every app registered on the bus.
     pub fn apps(&mut self) -> dbus::Res<Vec<Obj>> {
         let m = self.conn.call(REGISTRY, ROOT, ACCESSIBLE, "GetChildren", "", &[], ROUND)?;
-        Ok(m.arg(0)
-            .map(|v| v.items().iter().filter_map(Obj::from_value).collect())
-            .unwrap_or_default())
+        Ok(m.arg(0).map(|v| v.items().iter().filter_map(Obj::parse).collect()).unwrap_or_default())
     }
 
     /// Process ids of `apps`, asked of the bus itself, so a program can't
@@ -305,7 +303,7 @@ impl A11y {
             .filter_map(Result::ok)
             .flat_map(|m| {
                 m.arg(0)
-                    .map(|v| v.items().iter().filter_map(Obj::from_value).collect::<Vec<_>>())
+                    .map(|v| v.items().iter().filter_map(Obj::parse).collect::<Vec<_>>())
                     .unwrap_or_default()
             })
             .collect();
@@ -445,7 +443,7 @@ impl A11y {
         }
         if !done && !self.no_cache.contains(&frame.bus) {
             method = Method::Cache;
-            match self.from_cache(frame) {
+            match self.cached_items(frame) {
                 // Qt only caches what it has already been asked about, so
                 // an empty answer doesn't mean an empty window.
                 Ok(items) if !items.is_empty() => {
@@ -546,13 +544,11 @@ impl A11y {
             &body,
             ROUND,
         )?;
-        Ok(m.arg(0)
-            .map(|v| v.items().iter().filter_map(Obj::from_value).collect())
-            .unwrap_or_default())
+        Ok(m.arg(0).map(|v| v.items().iter().filter_map(Obj::parse).collect()).unwrap_or_default())
     }
 
     /// Cache.GetItems, filtered down to what's under `frame`.
-    fn from_cache(&mut self, frame: &Obj) -> dbus::Res<Vec<(Obj, u32, String)>> {
+    fn cached_items(&mut self, frame: &Obj) -> dbus::Res<Vec<(Obj, u32, String)>> {
         let m = self.conn.call(
             &frame.bus,
             "/org/a11y/atspi/cache",
@@ -578,7 +574,7 @@ impl A11y {
             if f.len() < 10 {
                 continue;
             }
-            let Some(obj) = Obj::from_value(&f[0]) else { continue };
+            let Some(obj) = Obj::parse(&f[0]) else { continue };
             let parent = f[2].items().get(1).and_then(Value::str).map(str::to_string);
             let words: Vec<u32> = f[9].items().iter().filter_map(Value::u32).collect();
             all.push(Item {
@@ -680,7 +676,7 @@ impl A11y {
                 if let Ok(m) = &r[0]
                     && let Some(v) = m.arg(0)
                 {
-                    next.extend(v.items().iter().filter_map(Obj::from_value));
+                    next.extend(v.items().iter().filter_map(Obj::parse));
                 }
             }
             seen += next.len();

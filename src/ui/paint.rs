@@ -187,27 +187,6 @@ impl<'a> Painter<'a> {
         }
     }
 
-    /// Radial "glow" swatch.
-    pub fn radial(&mut self, cx: f32, cy: f32, r: f32, inner: Col, outer: Col) {
-        let Some(path) = PathBuilder::from_circle(cx, cy, r) else {
-            return;
-        };
-        let Some(shader) = tiny_skia::RadialGradient::new(
-            Point::from_xy(cx, cy - r * 0.3),
-            0.0,
-            Point::from_xy(cx, cy),
-            r,
-            vec![GradientStop::new(0.0, inner.sk()), GradientStop::new(1.0, outer.sk())],
-            SpreadMode::Pad,
-            Transform::identity(),
-        ) else {
-            return self.circle(cx, cy, r, inner);
-        };
-        let paint = Paint { shader, anti_alias: true, ..Default::default() };
-        let tf = self.tf();
-        self.pm.fill_path(&path, &paint, FillRule::Winding, tf, self.mask.as_ref());
-    }
-
     pub fn line(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, width: f32, c: Col) {
         let mut pb = PathBuilder::new();
         pb.move_to(x0, y0);

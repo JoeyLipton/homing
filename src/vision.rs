@@ -25,7 +25,7 @@ impl Gray {
     /// From 32-bit pixels in X's byte order (BGRx on little-endian).
     pub fn from_bgrx(w: usize, h: usize, data: &[u8], lsb_first: bool) -> Gray {
         let mut px = Vec::with_capacity(w * h);
-        for p in data.chunks_exact(4).take(w * h) {
+        for p in data.as_chunks::<4>().0.iter().take(w * h) {
             let (b, g, r) = if lsb_first { (p[0], p[1], p[2]) } else { (p[3], p[2], p[1]) };
             px.push(((r as u32 * 77 + g as u32 * 150 + b as u32 * 29) >> 8) as u8);
         }

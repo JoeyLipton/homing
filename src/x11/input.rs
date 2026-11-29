@@ -39,15 +39,6 @@ impl ClickKind {
     pub const RIGHT: ClickKind = ClickKind { button: Button::Right, count: 1 };
     pub const MIDDLE: ClickKind = ClickKind { button: Button::Middle, count: 1 };
     pub const DOUBLE: ClickKind = ClickKind { button: Button::Left, count: 2 };
-
-    pub fn name(self) -> &'static str {
-        match (self.button, self.count) {
-            (Button::Left, 2) => "double click",
-            (Button::Left, _) => "click",
-            (Button::Middle, _) => "middle click",
-            (Button::Right, _) => "right click",
-        }
-    }
 }
 
 const BUTTON_PRESS: u8 = 4;

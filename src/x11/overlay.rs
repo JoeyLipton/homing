@@ -119,10 +119,6 @@ impl Overlay {
         self.wins.iter().any(|x| x.win == w)
     }
 
-    pub fn is_shown(&self) -> bool {
-        self.wins.iter().any(|w| w.mapped)
-    }
-
     /// Draws `sprites` and shows the overlay.
     pub fn present(&mut self, xc: &Xc, fonts: &mut Fonts, sprites: &[Sprite]) -> Res<()> {
         let compositor = self.compositor;
@@ -220,11 +216,6 @@ impl Overlay {
             let _ = xc.conn.destroy_window(w.win);
         }
         let _ = xc.conn.flush();
-    }
-
-    /// The first overlay window, used as the keyboard-grab window.
-    pub fn any_window(&self) -> Option<Window> {
-        self.wins.first().map(|w| w.win)
     }
 }
 

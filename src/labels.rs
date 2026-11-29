@@ -166,6 +166,16 @@ impl Store {
         }
     }
 
+    pub fn clear(&mut self) {
+        self.apps.clear();
+        self.dirty = true;
+        self.save();
+    }
+
+    pub fn count(&self) -> usize {
+        self.apps.values().map(|a| a.labels.len()).sum()
+    }
+
     /// Labels for `ids` (in reading order), reusing remembered ones where
     /// they still fit.
     pub fn assign(&mut self, app: &str, ids: &[Identity], alphabet: &[char]) -> Vec<String> {

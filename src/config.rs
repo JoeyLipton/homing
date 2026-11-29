@@ -69,6 +69,16 @@ impl Shortcuts {
             Action::Search => &self.search,
         }
     }
+
+    pub fn set(&mut self, a: Action, v: String) {
+        match a {
+            Action::Click => self.click = v,
+            Action::Scroll => self.scroll = v,
+            Action::Windows => self.windows = v,
+            Action::Grid => self.grid = v,
+            Action::Search => self.search = v,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -81,6 +91,19 @@ pub enum Theme {
     Classic,
     /// See-through, picks light or dark text from what's behind it.
     Glass,
+}
+
+impl Theme {
+    pub const ALL: [Theme; 4] = [Theme::Dark, Theme::Light, Theme::Classic, Theme::Glass];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Theme::Dark => "Dark",
+            Theme::Light => "Light",
+            Theme::Classic => "Classic",
+            Theme::Glass => "Glass",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -338,6 +361,31 @@ impl Config {
                 let _ = std::fs::rename(&path, path.with_extension("toml.broken"));
                 Config::default()
             }
+        }
+    }
+
+    /// Writes the file atomically and returns what was written.
+    pub fn save(&self) -> std::io::Result<String> {
+        let path = Self::path();
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let text = toml::to_string_pretty(self).map_err(std::io::Error::other)?;
+        let tmp = path.with_extension("toml.tmp");
+        std::fs::write(&tmp, &text)?;
+        std::fs::rename(tmp, path)?;
+        Ok(text)
+    }
+
+    /// Adds or removes an app from the ignored list. Returns true if it's
+    /// now ignored.
+    pub fn toggle_ignored(&mut self, class: &str) -> bool {
+        if let Some(i) = self.ignored_apps.iter().position(|a| a.eq_ignore_ascii_case(class)) {
+            self.ignored_apps.remove(i);
+            false
+        } else {
+            self.ignored_apps.push(class.to_string());
+            true
         }
     }
 

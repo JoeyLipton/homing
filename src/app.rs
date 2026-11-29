@@ -22,14 +22,19 @@ use crate::notify;
 use crate::overview::{self, Overview, Pick, Thumbs, Win};
 use crate::scene::LabelStyle;
 use crate::scroll::{ScrollMode, Step};
+use crate::setup;
 use crate::sound::{Player, Sound};
 use crate::stats::{self, Stats};
-use crate::ui::Fonts;
+use crate::ui::{self, Fonts, Painter};
+use crate::views::settings::{self, Page, Settings};
+use crate::views::{Ctx, StatsView, Status, UiCmd, menu};
 use crate::vision;
 use crate::watch::FileWatch;
 use crate::x11::input::{self, ClickKind};
-use crate::x11::keys::{Grabs, Key, KeyMap};
+use crate::x11::keys::{self, Grabs, Key, KeyMap};
 use crate::x11::overlay::Overlay;
+use crate::x11::surface::Surface;
+use crate::x11::tray::Tray;
 use crate::x11::{self, Monitor, Res, Xc};
 
 static STOP: AtomicBool = AtomicBool::new(false);
@@ -125,8 +130,26 @@ pub struct App {
     thumb_at: Option<Instant>,
     stats: Stats,
     sound: Player,
+    tray: Tray,
+    tray_dirty: bool,
+    /// When to check that the tray took our icon, and how long to wait
+    /// after that if it didn't.
+    redock_at: Option<Instant>,
+    redock_wait: Duration,
+    menu: Option<Surface>,
+    settings: Option<(Surface, Settings)>,
+    ui_cmds: Vec<UiCmd>,
+    /// What the settings window shows that's slow to work out (the Apps
+    /// page), refreshed on request.
+    view_status: Status,
     running: bool,
 }
+
+const TRAY_SIZE: u16 = 22;
+/// i3bar rebuilds its bars when monitors change, which can drop our icon
+/// without the tray itself going away. Waits double up to the last one.
+const REDOCK_FIRST_WAIT: Duration = Duration::from_millis(500);
+const REDOCK_LAST_WAIT: Duration = Duration::from_secs(16);
 
 impl App {
     pub fn new(ipc: ipc::Server) -> Res<App> {
@@ -152,6 +175,7 @@ impl App {
                 | randr::NotifyMask::OUTPUT_CHANGE,
         )?;
         xc.watch_selection(xc.cm_selection)?;
+        xc.watch_selection(xc.tray_selection)?;
         // Held keys then send one release at the end instead of a
         // release/press pair per repeat, so scroll mode knows when you let go.
         xc.detectable_autorepeat();
@@ -183,11 +207,20 @@ impl App {
             thumb_at: None,
             stats: Stats::load(),
             sound: Player::new(),
+            tray: Tray::new(),
+            tray_dirty: true,
+            redock_at: None,
+            redock_wait: REDOCK_FIRST_WAIT,
+            menu: None,
+            settings: None,
+            ui_cmds: Vec::new(),
+            view_status: Status::default(),
             running: true,
         };
         app.refresh_monitors()?;
         app.regrab();
         app.ensure_accessibility();
+        app.dock_tray();
         Ok(app)
     }
 
@@ -202,11 +235,18 @@ impl App {
         let ifd = self.ipc.fd();
         let wfd = self.watch.as_ref().map_or(-1, FileWatch::fd);
         while self.running && !STOP.load(Ordering::SeqCst) {
-            while let Some(ev) = self.xc.conn.poll_for_event()? {
-                self.handle_event(ev)?;
+            // Writing to the X server can pull pending events into x11rb's
+            // buffer, where poll() can't see them. Keep going until a round
+            // handles nothing, so no event waits for the next wake-up.
+            self.drain()?;
+            loop {
+                self.tick();
+                self.process_ui();
+                self.xc.conn.flush()?;
+                if !self.drain()? {
+                    break;
+                }
             }
-            self.tick();
-            self.xc.conn.flush()?;
             if !self.running {
                 break;
             }
@@ -233,8 +273,23 @@ impl App {
         Ok(())
     }
 
+    /// Handles every event already received. Returns whether there were any.
+    fn drain(&mut self) -> Res<bool> {
+        let mut any = false;
+        while let Some(ev) = self.xc.conn.poll_for_event()? {
+            self.handle_event(ev)?;
+            any = true;
+        }
+        Ok(any)
+    }
+
     fn shutdown(&mut self) {
         self.leave_mode();
+        self.close_menu();
+        if let Some((s, _)) = self.settings.take() {
+            s.destroy(&self.xc);
+        }
+        self.tray.undock(&self.xc);
         self.grabs.release(&self.xc, &self.keymap);
         self.overlay.destroy(&self.xc);
         self.store.save();
@@ -243,8 +298,10 @@ impl App {
     }
 
     fn timeout_ms(&self) -> i32 {
-        let mut next =
-            [self.chain_at, self.thumb_at, self.stats.save_due()].into_iter().flatten().min();
+        let mut next = [self.chain_at, self.thumb_at, self.stats.save_due(), self.redock_at]
+            .into_iter()
+            .flatten()
+            .min();
         if let Mode::Scroll { scroll, .. } = &self.mode {
             for t in [scroll.next_tick(), scroll.auto_exit_at()].into_iter().flatten() {
                 next = Some(next.map_or(t, |n| n.min(t)));
@@ -265,6 +322,9 @@ impl App {
             if matches!(self.mode, Mode::Idle) {
                 self.start_click(None, false, true);
             }
+        }
+        if self.redock_at.is_some_and(|t| now >= t) {
+            self.check_dock();
         }
         if self.stats.save_due().is_some_and(|t| now >= t) {
             self.stats.save();
@@ -354,6 +414,69 @@ impl App {
     fn handle_event(&mut self, ev: Event) -> Res<()> {
         match ev {
             Event::KeyPress(e) => self.on_key(e),
+            Event::ButtonPress(e) => {
+                self.on_button(e.event, e.detail, e.event_x, e.event_y, e.root_x, e.root_y, true)
+            }
+            Event::ButtonRelease(e) => {
+                self.on_button(e.event, e.detail, e.event_x, e.event_y, e.root_x, e.root_y, false)
+            }
+            Event::MotionNotify(e) => {
+                if let Some(s) = self.surface_mut(e.event) {
+                    let (x, y) = s.logical(e.event_x, e.event_y);
+                    if s.input.motion(x, y) {
+                        s.dirty = true;
+                    }
+                }
+            }
+            Event::LeaveNotify(e) => {
+                if let Some(s) = self.surface_mut(e.event)
+                    && s.input.leave()
+                {
+                    s.dirty = true;
+                }
+            }
+            Event::ReparentNotify(e) if self.tray.owns(e.window) => {
+                self.tray.reparented(&self.xc, e.parent);
+                if self.tray.docked() {
+                    self.redock_at = None;
+                    self.redock_wait = REDOCK_FIRST_WAIT;
+                    self.tray_dirty = true;
+                } else {
+                    self.tray_lost();
+                }
+            }
+            Event::DestroyNotify(e) => {
+                if self.tray.owns(e.window) {
+                    self.tray_lost();
+                }
+                if self.settings.as_ref().is_some_and(|s| s.0.win == e.window) {
+                    self.ui_cmds.push(UiCmd::CloseSettings);
+                }
+                if self.menu.as_ref().is_some_and(|s| s.win == e.window) {
+                    self.ui_cmds.push(UiCmd::CloseMenu);
+                }
+            }
+            Event::ClientMessage(e) => {
+                if self.settings.as_ref().is_some_and(|s| s.0.win == e.window)
+                    && e.type_ == self.xc.atoms.WM_PROTOCOLS
+                    && e.data.as_data32()[0] == self.xc.atoms.WM_DELETE_WINDOW
+                {
+                    self.ui_cmds.push(UiCmd::CloseSettings);
+                }
+            }
+            Event::Expose(e) if self.tray.owns(e.window) => self.tray_dirty = true,
+            Event::Expose(e) if e.count == 0 && self.surface_mut(e.window).is_some() => {
+                if let Some(s) = self.surface_mut(e.window) {
+                    s.dirty = true;
+                }
+            }
+            Event::ConfigureNotify(e) if self.tray.owns(e.window) => {
+                if (e.width, e.height) != (self.tray.w, self.tray.h) {
+                    self.tray.w = e.width;
+                    self.tray.h = e.height;
+                    self.tray_dirty = true;
+                }
+            }
             Event::KeyRelease(e) => {
                 if let Mode::Scroll { scroll, .. } = &mut self.mode {
                     scroll.key_release(e.detail);
@@ -386,6 +509,10 @@ impl App {
             | Event::ConfigureNotify(_) => {
                 self.refresh_monitors()?;
             }
+            Event::XfixesSelectionNotify(e) if e.selection == self.xc.tray_selection => {
+                self.redock_wait = REDOCK_FIRST_WAIT;
+                self.dock_tray();
+            }
             Event::XfixesSelectionNotify(_) => {
                 self.leave_mode();
                 self.refresh_monitors()?;
@@ -398,8 +525,29 @@ impl App {
     fn on_key(&mut self, e: KeyPressEvent) {
         let key = Key::decode(&self.keymap, e.detail, u16::from(e.state));
         if matches!(self.mode, Mode::Idle) {
-            if let Some(a) = self.grabs.lookup(e.detail, u16::from(e.state)) {
+            let hotkey = self.grabs.lookup(e.detail, u16::from(e.state));
+            let recording = self.settings.as_ref().is_some_and(|s| s.1.recording.is_some());
+            if recording && let Some((s, _)) = &mut self.settings {
+                s.input.key(ui_key(&key));
+                s.dirty = true;
+                return;
+            }
+            if self.menu.is_some() {
+                if key.base == keys::sym::ESCAPE {
+                    self.ui_cmds.push(UiCmd::CloseMenu);
+                } else if let Some(a) = hotkey {
+                    self.close_menu();
+                    self.action(a);
+                }
+                return;
+            }
+            if let Some(a) = hotkey {
                 self.action(a);
+                return;
+            }
+            if let Some(s) = self.surface_mut(e.event) {
+                s.input.key(ui_key(&key));
+                s.dirty = true;
             }
             return;
         }
@@ -445,7 +593,6 @@ impl App {
             },
             Mode::Scroll { scroll, .. } => match scroll.key_press(key) {
                 Step::Nothing => {}
-                Step::Redraw => self.redraw(),
                 Step::Wheel { dx, dy } => {
                     let _ = input::wheel(&self.xc, dx, dy);
                 }
@@ -1014,6 +1161,361 @@ impl App {
         }
     }
 
+    // ---- tray, menu and settings ------------------------------------
+
+    fn dock_tray(&mut self) {
+        if !self.cfg.tray_icon {
+            self.tray.undock(&self.xc);
+            return;
+        }
+        let size = (TRAY_SIZE as f32 * self.scale).round() as u16;
+        if let Err(e) = self.tray.refresh(&self.xc, size) {
+            eprintln!("homing: couldn't dock in the tray: {e}");
+        }
+        self.tray_dirty = true;
+        if self.tray.has_manager() && !self.tray.docked() {
+            self.redock_at = Some(Instant::now() + self.redock_wait);
+        }
+    }
+
+    fn check_dock(&mut self) {
+        self.redock_at = None;
+        if self.tray.docked() || !self.cfg.tray_icon {
+            return;
+        }
+        self.tray.undock(&self.xc);
+        self.redock_wait = (self.redock_wait * 2).min(REDOCK_LAST_WAIT);
+        self.dock_tray();
+    }
+
+    fn tray_lost(&mut self) {
+        self.tray.lost(&self.xc);
+        self.redock_at = Some(Instant::now() + self.redock_wait);
+    }
+
+    fn draw_tray(&mut self) -> Res<()> {
+        self.tray_dirty = false;
+        let (w, h) = (self.tray.w as u32, self.tray.h as u32);
+        if self.tray.win.is_none() || w == 0 || h == 0 {
+            return Ok(());
+        }
+        let Some(mut pm) = tiny_skia::Pixmap::new(w, h) else { return Ok(()) };
+        {
+            let mut p = Painter::new(&mut pm, &mut self.fonts, 1.0);
+            let size = w.min(h) as f32;
+            let col = if self.paused { ui::style::WHITE.fade(0.45) } else { ui::style::WHITE };
+            ui::icons::draw(
+                &mut p,
+                ui::icons::Icon::Mark,
+                w as f32 / 2.0,
+                h as f32 / 2.0,
+                size * 0.92,
+                col,
+            );
+        }
+        let mut bgra = pm.take();
+        for px in bgra.as_chunks_mut::<4>().0 {
+            px.swap(0, 2);
+        }
+        self.tray.present(&self.xc, &bgra)
+    }
+
+    fn surface_mut(&mut self, w: Window) -> Option<&mut Surface> {
+        if let Some(m) = &mut self.menu
+            && m.win == w
+        {
+            return Some(m);
+        }
+        match &mut self.settings {
+            Some((s, _)) if s.win == w => Some(s),
+            _ => None,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn on_button(
+        &mut self,
+        win: Window,
+        button: u8,
+        ex: i16,
+        ey: i16,
+        rx: i16,
+        ry: i16,
+        press: bool,
+    ) {
+        if self.tray.owns(win) {
+            if press {
+                match button {
+                    1 | 3 => self.open_menu(rx, ry),
+                    2 => self.ui_cmds.push(UiCmd::TogglePause),
+                    _ => {}
+                }
+            }
+            return;
+        }
+        // A press outside the open menu closes it.
+        if press
+            && let Some(m) = &self.menu
+            && (win != m.win
+                || ex < 0
+                || ey < 0
+                || ex as f32 >= m.w * m.scale
+                || ey as f32 >= m.h * m.scale)
+        {
+            self.ui_cmds.push(UiCmd::CloseMenu);
+            return;
+        }
+        if let Some(s) = self.surface_mut(win) {
+            let (x, y) = s.logical(ex, ey);
+            let changed =
+                if press { s.input.press(button, x, y) } else { s.input.release(button, x, y) };
+            if changed {
+                s.dirty = true;
+            }
+        }
+    }
+
+    fn open_menu(&mut self, rx: i16, ry: i16) {
+        self.close_menu();
+        self.leave_mode();
+        let st = self.view_snapshot();
+        let h = menu::height(&self.cfg, &st);
+        let anchor = self.tray.root_rect(&self.xc).unwrap_or((rx, ry, 1, 1));
+        let (x, y) = place(&self.monitors, self.scale, anchor, menu::WIDTH, h);
+        match Surface::popup(&self.xc, x, y, menu::WIDTH, h, self.scale) {
+            Ok(s) => {
+                s.grab(&self.xc);
+                self.menu = Some(s);
+            }
+            Err(e) => eprintln!("homing: couldn't open the menu: {e}"),
+        }
+    }
+
+    fn close_menu(&mut self) {
+        if let Some(m) = self.menu.take() {
+            m.destroy(&self.xc);
+        }
+    }
+
+    fn open_settings(&mut self, page: Option<Page>) {
+        if let Some((s, view)) = &mut self.settings {
+            if let Some(p) = page {
+                view.show(p, &mut self.ui_cmds);
+            }
+            s.dirty = true;
+            let raise = ConfigureWindowAux::new().stack_mode(StackMode::ABOVE);
+            let _ = self.xc.conn.configure_window(s.win, &raise);
+            let _ = self.xc.activate(s.win);
+            return;
+        }
+        let m = self
+            .monitors
+            .iter()
+            .find(|m| m.primary)
+            .or(self.monitors.first())
+            .cloned()
+            .unwrap_or_default();
+        let (w, h) = (settings::WIDTH * self.scale, settings::HEIGHT * self.scale);
+        let x = m.x as i32 + (m.w as i32 - w as i32) / 2;
+        let y = m.y as i32 + (m.h as i32 - h as i32) / 2;
+        match Surface::dialog(
+            &self.xc,
+            x as i16,
+            y as i16,
+            settings::WIDTH,
+            settings::HEIGHT,
+            self.scale,
+            "Homing Settings",
+        ) {
+            Ok(s) => {
+                let mut view = Settings::new(page.unwrap_or(Page::General));
+                let p = view.page;
+                view.show(p, &mut self.ui_cmds);
+                self.refresh_view_status(false);
+                self.settings = Some((s, view));
+            }
+            Err(e) => eprintln!("homing: couldn't open settings: {e}"),
+        }
+    }
+
+    /// Fills in the slow parts of the settings window's status. `apps`
+    /// also checks every open window, which takes a moment.
+    fn refresh_view_status(&mut self, apps: bool) {
+        self.view_status.accessibility = a11y::status().ok().map(|s| s.enabled);
+        self.view_status.chromium_pending = setup::pending();
+        if apps {
+            let xc = &self.xc;
+            if self.a11y.is_none()
+                && let Ok(a) = a11y::bus_address(xc.at_spi_bus()).and_then(|a| A11y::connect(&a))
+            {
+                self.a11y = Some(a);
+            }
+            if let Some(bus) = &mut self.a11y {
+                self.view_status.apps = setup::report(&self.xc, bus);
+            }
+        }
+    }
+
+    /// The settings window and menu's view of things.
+    fn view_snapshot(&self) -> Status {
+        let s = &self.stats;
+        Status {
+            paused: self.paused,
+            shortcuts_failed: self.grabs.failed.clone(),
+            stats: StatsView {
+                today: s.day(&stats::today()),
+                all: s.all_time(),
+                streak: s.streak(),
+                recent: s.recent(16 * 7).into_iter().map(|(_, n)| n).collect(),
+                top: s.top_apps(30),
+            },
+            remembered_labels: self.store.count(),
+            sound_player: self.sound.available(),
+            config_path: Config::path().display().to_string(),
+            ..self.view_status.clone()
+        }
+    }
+
+    /// Draws open windows and the tray, and carries out what they asked for.
+    fn process_ui(&mut self) {
+        for _ in 0..4 {
+            if let Err(e) = self.render_surfaces() {
+                eprintln!("homing: couldn't draw a window: {e}");
+            }
+            if self.tray_dirty
+                && let Err(e) = self.draw_tray()
+            {
+                eprintln!("homing: couldn't draw the tray icon: {e}");
+            }
+            let cmds = std::mem::take(&mut self.ui_cmds);
+            if cmds.is_empty() {
+                break;
+            }
+            for c in cmds {
+                self.ui_cmd(c);
+            }
+        }
+    }
+
+    fn render_surfaces(&mut self) -> Res<()> {
+        let dirty = self.menu.as_ref().is_some_and(|s| s.dirty)
+            || self.settings.as_ref().is_some_and(|s| s.0.dirty);
+        if !dirty {
+            return Ok(());
+        }
+        let st = self.view_snapshot();
+        let mut cmds = Vec::new();
+        let mut changed = false;
+        if let Some(m) = &mut self.menu
+            && m.dirty
+        {
+            let mut ctx = Ctx { cfg: &mut self.cfg, st: &st, cmds: &mut cmds, changed: false };
+            ui::frame(&mut m.pixmap, &mut m.input, &mut self.fonts, m.scale, |ui| {
+                menu::view(ui, &mut ctx)
+            });
+            changed |= ctx.changed;
+            m.present(&self.xc)?;
+            m.dirty = false;
+        }
+        if let Some((s, view)) = &mut self.settings
+            && s.dirty
+        {
+            let mut ctx = Ctx { cfg: &mut self.cfg, st: &st, cmds: &mut cmds, changed: false };
+            ui::frame(&mut s.pixmap, &mut s.input, &mut self.fonts, s.scale, |ui| {
+                view.view(ui, &mut ctx)
+            });
+            changed |= ctx.changed;
+            s.present(&self.xc)?;
+            s.dirty = false;
+        }
+        if changed {
+            self.config_changed();
+        }
+        self.ui_cmds.extend(cmds);
+        Ok(())
+    }
+
+    /// The settings window changed something: save it and apply it.
+    fn config_changed(&mut self) {
+        match self.cfg.save() {
+            Ok(text) => self.last_written = Some(text),
+            Err(e) => eprintln!("homing: couldn't save settings: {e}"),
+        }
+        if self.cfg.tray_icon != self.tray.win.is_some() {
+            self.dock_tray();
+        }
+        if let Some((s, _)) = &mut self.settings {
+            s.dirty = true;
+        }
+    }
+
+    fn ui_cmd(&mut self, c: UiCmd) {
+        let mut redraw = true;
+        match c {
+            UiCmd::Start(a) => {
+                self.close_menu();
+                let _ = self.xc.conn.flush();
+                self.action(a);
+                redraw = false;
+            }
+            UiCmd::OpenSettings(p) => self.open_settings(p),
+            UiCmd::CloseSettings => {
+                if let Some((s, _)) = self.settings.take() {
+                    s.destroy(&self.xc);
+                }
+                redraw = false;
+            }
+            UiCmd::CloseMenu => {
+                self.close_menu();
+                redraw = false;
+            }
+            UiCmd::TogglePause => {
+                self.paused = !self.paused;
+                self.leave_mode();
+                self.tray_dirty = true;
+            }
+            UiCmd::Quit => self.running = false,
+            UiCmd::Regrab => self.regrab(),
+            UiCmd::SetAccessibility(on) => {
+                if let Err(e) = a11y::set_enabled(on) {
+                    self.view_status.note = Some(format!("Couldn't change it: {e}"));
+                }
+                self.refresh_view_status(false);
+            }
+            UiCmd::SetupChromium => {
+                self.view_status.note = Some(match setup::apply() {
+                    Ok(n) => format!("Done ({n}). Restart those apps."),
+                    Err(e) => format!("Couldn't: {e}"),
+                });
+                self.refresh_view_status(false);
+            }
+            UiCmd::UndoChromium => {
+                let n = setup::undo_all();
+                self.view_status.note = Some(if n == 0 {
+                    "Nothing to undo.".into()
+                } else {
+                    format!("Took the flag out of {n} files.")
+                });
+                self.refresh_view_status(false);
+            }
+            UiCmd::RefreshApps => self.refresh_view_status(true),
+            UiCmd::ClearLabels => self.store.clear(),
+            UiCmd::ClearThumbs => self.thumbs.clear(),
+            UiCmd::ResetStats => self.stats.reset(),
+            UiCmd::OpenUrl(url) => {
+                let _ = std::process::Command::new("xdg-open")
+                    .arg(url)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn();
+            }
+        }
+        if redraw && let Some((s, _)) = &mut self.settings {
+            s.dirty = true;
+        }
+    }
+
     /// A key that matched nothing.
     fn bump(&mut self) {
         if self.cfg.sounds {
@@ -1104,7 +1606,11 @@ impl App {
                 self.action(Action::Windows);
                 String::new()
             }
-            Cmd::Settings(_) => String::new(),
+            Cmd::Settings(page) => {
+                let page = page.as_deref().and_then(Page::parse);
+                self.ui_cmds.push(UiCmd::OpenSettings(page));
+                String::new()
+            }
             Cmd::Pause => {
                 self.paused = true;
                 self.leave_mode();
@@ -1149,5 +1655,58 @@ impl App {
         } else {
             format!("{state}, {}", self.mode.name())
         }
+    }
+}
+
+/// A key event in the form the settings window's widgets want.
+fn ui_key(k: &Key) -> ui::Key {
+    ui::Key { keysym: k.keysym, base: k.base, ch: k.ch, mods: k.mods }
+}
+
+/// Where to put a popup of `w`×`h` (logical) next to `anchor` (root
+/// pixels): above it on a bottom bar, below it on a top bar, kept on screen.
+fn place(
+    monitors: &[Monitor],
+    scale: f32,
+    anchor: (i16, i16, u16, u16),
+    w: f32,
+    h: f32,
+) -> (i16, i16) {
+    let (dw, dh) = ((w * scale) as i32, (h * scale) as i32);
+    let (x, y, aw, ah) = (anchor.0 as i32, anchor.1 as i32, anchor.2 as i32, anchor.3 as i32);
+    let (ax, ay) = (x + aw / 2, y + ah / 2);
+    let m =
+        x11::monitor_at(monitors, ax, ay).map(Monitor::rect).unwrap_or(Rect::new(0, 0, 1920, 1080));
+    let margin = (8.0 * scale) as i32;
+    let px = (ax - dw / 2).clamp(m.x + margin, (m.right() - dw - margin).max(m.x + margin));
+    let gap = (6.0 * scale) as i32;
+    let py = if ay > m.cy() { y - dh - gap } else { y + ah + gap };
+    let py = py.clamp(m.y + margin, (m.bottom() - dh - margin).max(m.y + margin));
+    (px as i16, py as i16)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn monitor(x: i16, y: i16, w: u16, h: u16) -> Monitor {
+        Monitor { name: String::new(), x, y, w, h, primary: false }
+    }
+
+    #[test]
+    fn menus_open_above_a_bottom_bar() {
+        let mons = [monitor(0, 0, 1600, 900)];
+        let (_, y) = place(&mons, 1.0, (1580, 880, 20, 20), 200.0, 300.0);
+        assert!(y as i32 + 300 <= 880);
+        let (x, _) = place(&mons, 1.0, (1580, 880, 20, 20), 200.0, 300.0);
+        assert!(x as i32 + 200 <= 1600, "kept on screen");
+    }
+
+    #[test]
+    fn menus_open_below_a_top_bar() {
+        let mons = [monitor(0, 0, 1600, 900), monitor(1600, 0, 1920, 1080)];
+        let (x, y) = place(&mons, 1.0, (1700, 2, 20, 20), 200.0, 300.0);
+        assert!(y >= 22);
+        assert!(x >= 1600);
     }
 }

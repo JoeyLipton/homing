@@ -25,17 +25,11 @@ pub mod sym {
     pub const UP: u32 = 0xff52;
     pub const RIGHT: u32 = 0xff53;
     pub const DOWN: u32 = 0xff54;
-    pub const PAGE_UP: u32 = 0xff55;
-    pub const PAGE_DOWN: u32 = 0xff56;
     pub const END: u32 = 0xff57;
     pub const KP_ENTER: u32 = 0xff8d;
     pub const DELETE: u32 = 0xffff;
     pub const NUM_LOCK: u32 = 0xff7f;
-    pub const CAPS_LOCK: u32 = 0xffe5;
-    pub const HYPER_L: u32 = 0xffed;
-    pub const SPACE: u32 = 0x20;
     pub const SLASH: u32 = 0x2f;
-    pub const SEMICOLON: u32 = 0x3b;
 }
 
 /// Keycode → keysym table from the server.

@@ -44,7 +44,6 @@ impl Dir {
 #[derive(Debug, PartialEq)]
 pub enum Step {
     Nothing,
-    Redraw,
     /// Send this many wheel clicks now.
     Wheel {
         dx: i32,

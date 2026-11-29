@@ -21,6 +21,7 @@ mod setup;
 mod sound;
 mod stats;
 mod ui;
+mod views;
 mod vision;
 mod watch;
 mod x11;

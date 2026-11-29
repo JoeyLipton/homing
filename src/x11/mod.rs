@@ -3,6 +3,8 @@
 pub mod input;
 pub mod keys;
 pub mod overlay;
+pub mod surface;
+pub mod tray;
 
 use std::error::Error;
 
@@ -75,7 +77,6 @@ impl Monitor {
 
 pub struct Xc {
     pub conn: RustConnection,
-    pub screen: usize,
     pub root: Window,
     pub root_visual: Visualid,
     pub root_depth: u8,
@@ -133,7 +134,6 @@ impl Xc {
 
         let max_request_bytes = conn.maximum_request_bytes();
         Ok(Xc {
-            screen: screen_num,
             root: screen.root,
             root_visual: screen.root_visual,
             root_depth: screen.root_depth,
@@ -330,20 +330,6 @@ impl Xc {
             .and_then(|c| c.reply().ok())
             .and_then(|r| r.value32().map(Iterator::collect))
             .unwrap_or_default()
-    }
-
-    /// WM_CLASS of every managed client window, for the ignored-apps list.
-    pub fn client_classes(&self) -> Vec<String> {
-        let mut out: Vec<String> = self
-            .clients()
-            .into_iter()
-            .filter_map(|w| self.wm_class(w))
-            .map(|(_, class)| class)
-            .filter(|c| !c.is_empty() && !c.eq_ignore_ascii_case("homing"))
-            .collect();
-        out.sort_by_key(|c| c.to_ascii_lowercase());
-        out.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
-        out
     }
 
     /// i3's IPC socket, from the root window.
