@@ -86,8 +86,8 @@ pub struct Setup {
     pub start_in_search: bool,
     /// The targets are grid cells: outline them and centre their labels.
     pub grid: bool,
-    /// Labels are kept inside this (the whole screen).
-    pub bounds: Rect,
+    /// The monitors. A label stays on the monitor its target is on.
+    pub screens: Vec<Rect>,
     /// Where the hint bar goes: the usable part of the screen.
     pub hint_area: Rect,
 }
@@ -110,7 +110,7 @@ impl Hints {
                 t.label_rect = Rect::new(t.rect.cx() - w / 2, t.rect.cy() - h / 2, w, h);
             }
         } else {
-            place_labels(fonts, &mut targets, &s.style, s.bounds);
+            place_labels(fonts, &mut targets, &s.style, &s.screens);
         }
         let hint_size = (s.style.size * 0.95).round();
         Hints {
@@ -512,7 +512,7 @@ fn split(area: Rect, cols: i32, rows: i32) -> Vec<Rect> {
 /// targets (its own included) and labels wins. So an icon on the bottom row of a window
 /// or in a bar at the bottom of the screen gets its label above, and one in
 /// a column of checkboxes gets it to the side.
-fn place_labels(fonts: &mut Fonts, targets: &mut [Target], style: &LabelStyle, bounds: Rect) {
+fn place_labels(fonts: &mut Fonts, targets: &mut [Target], style: &LabelStyle, screens: &[Rect]) {
     const GAP: i32 = 1;
     // What matters is the middle of each target, where its icon or text is;
     // covering a button's padding or edge is fine.
@@ -536,7 +536,10 @@ fn place_labels(fonts: &mut Fonts, targets: &mut [Target], style: &LabelStyle, b
     for (i, t) in targets.iter_mut().enumerate() {
         let (w, h) = scene::label_size(fonts, &t.label, style);
         let r = t.rect;
-        let window = t.window;
+        // Labels never cross onto another monitor: everything below stays
+        // inside the target's own.
+        let bounds = monitor_of(screens, &r);
+        let window = t.window.intersect(&bounds).unwrap_or(t.window);
         // Windows tiled next to this one: a label shouldn't hang over them,
         // or it looks like theirs. (A dialog over its main window overlaps
         // it, and isn't counted.)
@@ -665,6 +668,28 @@ fn place_labels(fonts: &mut Fonts, targets: &mut [Target], style: &LabelStyle, b
         t.label_rect = Rect::new(x, y, w, h);
         placed.push(t.label_rect);
     }
+}
+
+/// The monitor `r` is on: the one holding its middle, or else the one it
+/// overlaps most, or else the nearest.
+fn monitor_of(screens: &[Rect], r: &Rect) -> Rect {
+    if let Some(m) = screens.iter().find(|m| m.contains_point(r.cx(), r.cy())) {
+        return *m;
+    }
+    let overlap = |m: &Rect| m.intersect(r).map_or(0, |i| i.area());
+    if let Some(m) = screens.iter().filter(|m| overlap(m) > 0).max_by_key(|m| overlap(m)) {
+        return *m;
+    }
+    let far = |m: &Rect| {
+        let (dx, dy) = ((m.cx() - r.cx()) as i64, (m.cy() - r.cy()) as i64);
+        dx * dx + dy * dy
+    };
+    screens.iter().min_by_key(|m| far(m)).copied().unwrap_or(Rect::new(
+        -(1 << 14),
+        -(1 << 14),
+        1 << 15,
+        1 << 15,
+    ))
 }
 
 /// Which targets are in the top rows of their window: nothing else that's
@@ -842,7 +867,7 @@ mod tests {
             forced: None,
             start_in_search: false,
             grid: false,
-            bounds: Rect::new(0, 0, 800, 600),
+            screens: vec![Rect::new(0, 0, 800, 600)],
             hint_area: Rect::new(0, 0, 800, 600),
         };
         Hints::new(&mut fonts, ts, labels, setup)
@@ -885,6 +910,30 @@ mod tests {
     }
 
     #[test]
+    fn labels_stay_on_their_own_monitor() {
+        // Two monitors side by side. Things right at the left edge of the
+        // right one: a radio button, a word found in a picture, a toolbar
+        // icon in a window that also reaches onto the left monitor.
+        let left = Rect::new(0, 0, 1920, 1080);
+        let right = Rect::new(1920, 0, 2560, 1440);
+        let dialog = Rect::new(1920, 100, 600, 400);
+        let wide = Rect::new(1500, 600, 1000, 400);
+        let mut ts = [
+            with_role(Rect::new(1922, 200, 18, 18), role::RADIO_BUTTON),
+            with_role(Rect::new(1921, 260, 60, 14), 0),
+            with_role(Rect::new(1922, 640, 24, 24), role::PUSH_BUTTON),
+        ];
+        ts[0].window = dialog;
+        ts[1].window = dialog;
+        ts[2].window = wide;
+        let style = LabelStyle { theme: Theme::Dark, size: 13.0 };
+        place_labels(&mut Fonts::new(), &mut ts, &style, &[left, right]);
+        for t in &ts {
+            assert!(right.contains(&t.label_rect), "crossed over: {:?}", t.label_rect);
+        }
+    }
+
+    #[test]
     fn terminal_labels_stay_in_their_tile() {
         // A terminal tiled to the right of another window; its first line
         // starts a pixel below the window's top.
@@ -905,7 +954,7 @@ mod tests {
         other.window = left;
         ts.insert(0, other);
         let style = LabelStyle { theme: Theme::Dark, size: 13.0 };
-        place_labels(&mut Fonts::new(), &mut ts, &style, Rect::new(0, 0, 1400, 700));
+        place_labels(&mut Fonts::new(), &mut ts, &style, &[Rect::new(0, 0, 1400, 700)]);
         for t in &ts[1..] {
             assert!(t.label_rect.y >= term.y, "in the title bar: {:?}", t.label_rect);
             assert!(t.label_rect.intersect(&left).is_none(), "over the next window: {t:?}");
@@ -947,7 +996,7 @@ mod tests {
         for t in ts.iter_mut() {
             t.window = window;
         }
-        place_labels(&mut Fonts::new(), ts, &style, screen);
+        place_labels(&mut Fonts::new(), ts, &style, &[screen]);
     }
 
     #[test]

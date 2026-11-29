@@ -244,7 +244,7 @@ impl Overview {
             forced: None,
             start_in_search: false,
             grid: true,
-            bounds: monitor,
+            screens: vec![monitor],
             hint_area: monitor,
         };
         let hints = Hints::new(fonts, targets, labels, setup);

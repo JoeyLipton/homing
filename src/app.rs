@@ -1082,7 +1082,7 @@ impl App {
             forced,
             start_in_search: search,
             grid: false,
-            bounds: self.screen(),
+            screens: self.monitors.iter().map(Monitor::rect).collect(),
             hint_area: self.hint_area(focus.rect),
         };
         let hints = Hints::new(&mut self.fonts, targets, labels, setup);
@@ -1094,17 +1094,6 @@ impl App {
     /// over a bar at the bottom rather than over the window.
     fn hint_area(&self, rect: Rect) -> Rect {
         x11::monitor_at(&self.monitors, rect.cx(), rect.cy()).map(Monitor::rect).unwrap_or(rect)
-    }
-
-    /// The whole screen, all monitors.
-    fn screen(&self) -> Rect {
-        let mut it = self.monitors.iter().map(Monitor::rect);
-        let first = it.next().unwrap_or(Rect::new(0, 0, 1 << 14, 1 << 14));
-        it.fold(first, |a, b| {
-            let x = a.x.min(b.x);
-            let y = a.y.min(b.y);
-            Rect::new(x, y, a.right().max(b.right()) - x, a.bottom().max(b.bottom()) - y)
-        })
     }
 
     /// Things that look clickable in pictures of `windows`, minus what
@@ -1228,7 +1217,7 @@ impl App {
             forced,
             start_in_search: false,
             grid: true,
-            bounds: self.screen(),
+            screens: self.monitors.iter().map(Monitor::rect).collect(),
             hint_area: self.hint_area(focus.rect),
         };
         Hints::new(&mut self.fonts, targets, labels, setup)
