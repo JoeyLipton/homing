@@ -517,12 +517,16 @@ fn place_labels(
 ) {
     const GAP: i32 = 1;
     let rects: Vec<Rect> = targets.iter().map(|t| t.rect).collect();
+    let bar = menu_bar_items(targets);
     let mut placed: Vec<Rect> = Vec::with_capacity(targets.len());
-    for t in targets.iter_mut() {
+    for (i, t) in targets.iter_mut().enumerate() {
         let (w, h) = scene::label_size(fonts, &t.label, style);
         let r = t.rect;
         let inside = window.intersect(&r).is_some_and(|i| i.area() * 2 >= r.area());
-        let area = if inside { window } else { bounds };
+        // Radio buttons and check boxes always get their label on the left,
+        // even when that's just outside a dialog's edge.
+        let toggle = matches!(t.role, role::RADIO_BUTTON | role::CHECK_BOX);
+        let area = if inside && !toggle { window } else { bounds };
         let iconish = r.w * 4 <= r.h * 5 && r.w < w * 3;
         let short = r.h * 2 < h * 3;
         let below = (r.cx() - w / 2, r.bottom() + GAP);
@@ -531,7 +535,14 @@ fn place_labels(
         let right = (r.right() + GAP, r.cy() - h / 2);
         let above_start = (r.x, r.y - h - GAP);
         let below_start = (r.x, r.bottom() + GAP);
-        let spots: Vec<(i32, i32)> = if iconish {
+        let spots: Vec<(i32, i32)> = if toggle {
+            vec![left]
+        } else if bar[i] {
+            // File, Edit, View…: below the name, tucked up into the space
+            // under the text, so it sits in the seam between the menu bar and
+            // whatever is below it (often a toolbar) and covers neither.
+            vec![(r.cx() - w / 2, r.bottom() - h / 3), below, above_mid]
+        } else if iconish {
             vec![below, above_mid, left, right]
         } else if short && t.role == 0 {
             // Words found in a picture sit close together (a terminal): the
@@ -607,6 +618,25 @@ fn place_labels(
         t.label_rect = Rect::new(x, y, w, h);
         placed.push(t.label_rect);
     }
+}
+
+/// Which targets are the entries of a menu bar: menus sitting side by side
+/// in a row (pop-up menus run top to bottom instead).
+fn menu_bar_items(targets: &[Target]) -> Vec<bool> {
+    let is_menu = |t: &Target| matches!(t.role, role::MENU | role::MENU_ITEM) && t.rect.h < 48;
+    targets
+        .iter()
+        .enumerate()
+        .map(|(i, t)| {
+            is_menu(t)
+                && targets.iter().enumerate().any(|(j, o)| {
+                    j != i
+                        && is_menu(o)
+                        && (o.rect.cy() - t.rect.cy()).abs() <= 4
+                        && (o.rect.x >= t.rect.right() || o.rect.right() <= t.rect.x)
+                })
+        })
+        .collect()
 }
 
 /// Orders targets for reading and gives them labels (fresh or remembered).
@@ -755,6 +785,56 @@ mod tests {
         let overlap = ts[0].label_rect.intersect(&ts[1].label_rect).map_or(0, |i| i.area());
         assert!(overlap * 4 <= ts[0].label_rect.area(), "labels overlap: {ts:?}");
         assert!(ts[1].label_rect.y > ts[0].label_rect.y, "in line order: {ts:?}");
+    }
+
+    fn with_role(r: Rect, role: u32) -> Target {
+        Target {
+            rect: r,
+            name: String::new(),
+            role,
+            label: "as".into(),
+            label_rect: Rect::default(),
+        }
+    }
+
+    #[test]
+    fn menu_bar_labels_go_below_the_menus() {
+        let window = Rect::new(0, 20, 800, 600);
+        let mut ts: Vec<Target> = [(4, 38), (46, 40), (90, 42), (136, 40)]
+            .iter()
+            .map(|&(x, w)| with_role(Rect::new(x, 20, w, 26), role::MENU))
+            .collect();
+        // A pop-up menu's items, one under the other, aren't a menu bar.
+        ts.push(with_role(Rect::new(300, 200, 160, 26), role::MENU_ITEM));
+        ts.push(with_role(Rect::new(300, 226, 160, 26), role::MENU_ITEM));
+        assert_eq!(menu_bar_items(&ts), [true, true, true, true, false, false]);
+        place(&mut ts, window, Rect::new(0, 0, 800, 640));
+        for t in &ts[..4] {
+            // Under the name: at most the bottom third of the row.
+            let r = t.rect;
+            assert!(t.label_rect.y >= r.y + r.h * 2 / 3, "below: {r:?} {:?}", t.label_rect);
+            assert_eq!(t.label_rect.cx(), r.cx(), "centred under the name");
+        }
+    }
+
+    #[test]
+    fn radio_buttons_get_labels_on_their_left() {
+        // GTK 3 radio buttons: the circle and its text, right by a dialog's
+        // edge, one under the other.
+        let window = Rect::new(400, 200, 500, 300);
+        let mut ts: Vec<Target> = (0..3)
+            .map(|i| with_role(Rect::new(408, 240 + i * 24, 220, 22), role::RADIO_BUTTON))
+            .collect();
+        place(&mut ts, window, Rect::new(0, 0, 1400, 900));
+        for t in &ts {
+            assert!(
+                t.label_rect.right() <= t.rect.x,
+                "left of it: {:?} {:?}",
+                t.rect,
+                t.label_rect
+            );
+            assert!((t.label_rect.cy() - t.rect.cy()).abs() <= 1, "level with it");
+        }
     }
 
     #[test]
