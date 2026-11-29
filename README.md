@@ -28,11 +28,12 @@ are real, recorded with <code>scripts/screenshots.sh</code>.</sub>
   window you can see, so you can click into a window without focusing it
   first. Type one to click it. Hold Shift for a right click, Ctrl for a
   middle click (new tab, in a browser), Alt for a double click.
-- **Each screen has its own keys.** With more than one monitor, the left
-  one's labels use the keys under your left hand and the right one's the
-  keys under your right hand (or a third each, with three), so the first
-  key tells you where a label is. A monitor keeps its keys wherever you
-  plug it in.
+- **Each screen has its own keys.** With more than one monitor, each
+  one's labels start with keys of its own, so the first key tells you
+  where a label is, and the second can be any key. Every label is then two
+  keys, on every screen. Drag your main screen to the top in Settings ›
+  Clicking › Screens: it gets the most keys and the easiest ones. A
+  monitor keeps its keys wherever you plug it in.
 - **Search.** Press `/` and type part of a button's text, then Return.
 - **Scroll mode** (`Super+Shift+S`). `j` and `k` scroll, `d` and `u` move
   half a page, `gg` and `G` go to the top and bottom. Hold a key to keep
@@ -230,9 +231,15 @@ show_numbers = true
 all_workspaces = true
 thumbnails = true
 
-[screens]                   # keys for each monitor, filled in by Homing
-"Built-in screen" = "jklhuiopnmy"
-"LG HDR 4K" = "asdfgqwerzxcvtb"
+# Monitors, main one first, and the keys their labels start with.
+# Homing fills these in; Settings can reorder them.
+[[screens]]
+name = "LG HDR 4K"
+keys = "asdfgqwerzxcvtb"
+
+[[screens]]
+name = "Built-in screen"
+keys = "jklhuiopnmy"
 ```
 
 If you'd rather bind keys in i3 than have Homing grab them, set

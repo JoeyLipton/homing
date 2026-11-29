@@ -29,8 +29,9 @@ exec \-\-no\-startup\-id homing
 .TP
 .BR click " [" right | middle | double ]
 Show labels on every window on screen and click the one you type. With
-more than one monitor, each monitor's labels use keys of their own; see
-.B [screens]
+more than one monitor, each monitor's labels start with keys of their
+own and are always two keys long; see
+.B [[screens]]
 under FILES.
 .TP
 .B search
@@ -144,10 +145,15 @@ and the like are free.
 .I ~/.config/homing/homing.toml
 Settings. The settings window saves here, and edits apply as soon as the
 file is saved. Its
-.B [screens]
-table holds the keys each monitor's labels use, by monitor name. Homing
-fills it in the first time it sees more than one monitor, splitting the
-keys between your hands; change it to taste.
+.B [[screens]]
+list holds your monitors, main one first, each with a
+.B name
+and the
+.B keys
+its labels start with. Homing fills it in the first time it sees more
+than one monitor, splitting the keys between your hands and giving the
+main monitor the most. Reorder it in the settings window, or edit it;
+empty keys are filled in again.
 .TP
 .I ~/.local/state/homing/stats.json
 Daily usage totals.

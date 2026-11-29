@@ -6,9 +6,10 @@ The first release.
 
 - **Click mode** (`Super+C`): a label on every button, link and field in
   every window on screen, on every monitor; type it to click. With more
-  than one monitor, each one's labels use keys of their own, split
-  between your hands, and a monitor keeps its keys wherever it's plugged
-  in. Shift, Ctrl and Alt make it a
+  than one monitor, each one's labels start with keys of their own and
+  are always two keys long. Drag your main monitor to the top in
+  Settings to give it the most keys, and the easiest ones. A monitor
+  keeps its keys wherever it's plugged in. Shift, Ctrl and Alt make it a
   right, middle or double click. `/` searches the text of buttons instead.
   Labels can keep clicking after each click (chains), stay the same for
   the same buttons (stable labels), and come in four styles.
