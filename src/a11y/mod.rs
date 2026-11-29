@@ -590,19 +590,39 @@ impl A11y {
     /// Collection.GetMatches with a rule for "visible and clickable or
     /// scrollable".
     fn get_matches(&mut self, frame: &Obj) -> dbus::Res<Vec<Obj>> {
+        const SIG: &str = "(aiia{ss}iaiiasib)uib";
         let mut roles: Vec<u32> = role::CLICKABLE.to_vec();
         roles.extend_from_slice(role::SCROLLABLE);
-        let body = match_rule_body(&[state::SHOWING, state::VISIBLE], &roles);
-        let m = self.conn.call(
-            &frame.bus,
-            &frame.path,
-            COLLECTION,
-            "GetMatches",
-            "(aiia{ss}iaiiasib)uib",
-            &body,
-            ROUND,
-        )?;
-        Ok(m.arg(0).map(|v| v.items().iter().filter_map(Obj::parse).collect()).unwrap_or_default())
+        let shown = [state::SHOWING, state::VISIBLE];
+        let clickable = match_rule_body(&shown, &roles);
+        // GTK 3 text fields have the plain "text" role; ask for the
+        // editable ones separately, in the same round trip.
+        let fields =
+            match_rule_body(&[state::SHOWING, state::VISIBLE, state::EDITABLE], &[role::TEXT]);
+        let a = self.conn.send(&frame.bus, &frame.path, COLLECTION, "GetMatches", SIG, &clickable);
+        let b = self.conn.send(&frame.bus, &frame.path, COLLECTION, "GetMatches", SIG, &fields);
+        let mut replies = self.conn.wait_all(&[a, b], Instant::now() + ROUND).into_iter();
+        let first = match replies.next() {
+            Some(Ok(m)) => m,
+            Some(Err(dbus::Error::Timeout)) | None => {
+                return Err(dbus::Error::Slow(format!("GetMatches on {}", frame.bus)));
+            }
+            Some(Err(e)) => return Err(e),
+        };
+        let mut out: Vec<Obj> = first
+            .arg(0)
+            .map(|v| v.items().iter().filter_map(Obj::parse).collect())
+            .unwrap_or_default();
+        if let Some(Ok(m)) = replies.next()
+            && let Some(v) = m.arg(0)
+        {
+            for o in v.items().iter().filter_map(Obj::parse) {
+                if !out.contains(&o) {
+                    out.push(o);
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// Cache.GetItems, filtered down to what's under `frame`.
@@ -680,8 +700,7 @@ impl A11y {
         let mut out = Vec::new();
         for i in 0..all.len() {
             let it = &all[i];
-            let wanted = role::CLICKABLE.contains(&it.role) || role::SCROLLABLE.contains(&it.role);
-            if !wanted || !it.states.shown() {
+            if !role::wanted(it.role, it.states) || !it.states.shown() {
                 continue;
             }
             if is_under(i, &all, &index, &mut under, &frame.path) {
@@ -721,9 +740,7 @@ impl A11y {
                 }
                 let role =
                     r[2].as_ref().ok().and_then(|m| m.arg(0).and_then(Value::u32)).unwrap_or(0);
-                if o != frame
-                    && (role::CLICKABLE.contains(&role) || role::SCROLLABLE.contains(&role))
-                {
+                if o != frame && role::wanted(role, st) {
                     let name = r[3]
                         .as_ref()
                         .ok()

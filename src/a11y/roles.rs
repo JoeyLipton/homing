@@ -64,6 +64,15 @@ pub mod role {
     /// Areas that scroll.
     pub const SCROLLABLE: &[u32] = &[SCROLL_PANE, DOCUMENT_WEB, DOCUMENT_FRAME, TERMINAL];
 
+    /// Whether an element with this role and these states gets a label (or
+    /// counts as a scrollable area). GTK 3 text fields have the plain
+    /// "text" role, so text counts too when it's editable.
+    pub fn wanted(r: u32, states: super::state::States) -> bool {
+        CLICKABLE.contains(&r)
+            || SCROLLABLE.contains(&r)
+            || (r == TEXT && states.has(super::state::EDITABLE))
+    }
+
     /// Places you type into. Clicking one ends a click chain.
     pub fn is_text_input(r: u32) -> bool {
         matches!(r, ENTRY | PASSWORD_TEXT | TEXT | SPIN_BUTTON | AUTOCOMPLETE | TERMINAL)
@@ -123,6 +132,7 @@ pub mod role {
 
 pub mod state {
     pub const ACTIVE: u32 = 1;
+    pub const EDITABLE: u32 = 7;
     pub const DEFUNCT: u32 = 6;
     pub const ICONIFIED: u32 = 15;
     pub const SHOWING: u32 = 25;
@@ -168,6 +178,15 @@ mod tests {
         assert_eq!(b[1], 1 << (43 - 32));
         assert_eq!(b[2], 1 << (88 - 64));
         assert_eq!(b[4], 1 << (130 - 128));
+    }
+
+    #[test]
+    fn editable_text_is_wanted() {
+        use state::States;
+        let editable = States(1 << state::EDITABLE);
+        assert!(role::wanted(role::TEXT, editable));
+        assert!(!role::wanted(role::TEXT, States::default()), "plain text isn't");
+        assert!(role::wanted(role::PUSH_BUTTON, States::default()));
     }
 
     #[test]
