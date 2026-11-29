@@ -41,10 +41,15 @@ are real, recorded with <code>scripts/screenshots.sh</code>.</sub>
 - **Window overview** (`Super+O`). Every window on every workspace, with a
   recent picture of it. Type a label to go there, or hold Shift to bring
   it to the workspace you're on.
-- **Works in apps that show nothing.** Terminals, games and some
+- **Terminals.** Terminals built on VTE (Xfce Terminal, GNOME Terminal,
+  Tilix and others) share the text on screen, so every word gets a label
+  in exactly the right place, and `/` finds words by their text.
+- **Works in apps that show nothing.** Other terminals, games and some
   custom-drawn apps don't tell anyone what's in them. Homing finds the
   words and icons in a picture of the window, and a grid (`Tab` in click
-  mode) clicks anywhere.
+  mode) clicks anywhere. It reads the window itself, so a wallpaper
+  showing through a see-through terminal is never mistaken for buttons,
+  and a photo gets one label instead of one on every shape in it.
 - **Fast.** Homing finds the buttons on a busy web page (a couple of
   hundred of them) in about 15 milliseconds.
 - **Keeps clicking** if you want: labels come back after each click until
@@ -298,8 +303,14 @@ Super+click.
 
 For apps that share nothing, Homing takes a picture of the window, marks
 where brightness changes sharply, joins the marks into words and shapes,
-and labels the ones that are the right size to click. There's no model to
-download, and nothing leaves your computer.
+and labels the ones that are the right size to click. The picture is of
+the window's own contents, not the screen, so whatever shows through a
+see-through window stays out of it. Photos and other pictures are told
+apart from text and buttons by their grain and shading; a thumbnail gets
+one label, and a picture filling the window is treated as a background.
+Shapes much fainter than the clearest ones (a watermark, a texture) are
+left alone. There's no model to download, and nothing leaves your
+computer.
 
 ## Limits
 

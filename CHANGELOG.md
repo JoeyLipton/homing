@@ -13,9 +13,14 @@ The first release.
   right, middle or double click. `/` searches the text of buttons instead.
   Labels can keep clicking after each click (chains), stay the same for
   the same buttons (stable labels), and come in four styles.
-- **Apps without accessibility** (terminals, games): Homing looks for
-  words and icons in a picture of the window, and a grid (Tab, or
-  `homing grid`) clicks anywhere.
+- **Terminals built on VTE** (Xfce Terminal, GNOME Terminal, Tilix): a
+  label on every word on screen, from the text the terminal shares.
+- **Apps without accessibility** (other terminals, games): Homing looks
+  for words and icons in a picture of the window, and a grid (Tab, or
+  `homing grid`) clicks anywhere. It looks at the window's own picture,
+  so a wallpaper behind a see-through window doesn't get labels; a photo
+  gets one label, not one per shape in it; and faint shapes are left
+  alone.
 - **Scroll mode** (`Super+Shift+S`): `j`/`k`/`h`/`l`, `d`/`u` for half a
   page, `gg`/`G`, Shift to go faster, numbers to pick an area.
 - **Window overview** (`Super+O`): every window on every workspace as a
