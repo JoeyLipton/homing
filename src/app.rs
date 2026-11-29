@@ -22,6 +22,8 @@ use crate::notify;
 use crate::overview::{self, Overview, Pick, Thumbs, Win};
 use crate::scene::LabelStyle;
 use crate::scroll::{ScrollMode, Step};
+use crate::sound::{Player, Sound};
+use crate::stats::{self, Stats};
 use crate::ui::Fonts;
 use crate::vision;
 use crate::watch::FileWatch;
@@ -121,6 +123,8 @@ pub struct App {
     thumbs: Thumbs,
     /// When to snapshot the focused window.
     thumb_at: Option<Instant>,
+    stats: Stats,
+    sound: Player,
     running: bool,
 }
 
@@ -177,6 +181,8 @@ impl App {
             chain_at: None,
             thumbs: Thumbs::default(),
             thumb_at: None,
+            stats: Stats::load(),
+            sound: Player::new(),
             running: true,
         };
         app.refresh_monitors()?;
@@ -232,11 +238,13 @@ impl App {
         self.grabs.release(&self.xc, &self.keymap);
         self.overlay.destroy(&self.xc);
         self.store.save();
+        self.stats.save();
         let _ = self.xc.conn.flush();
     }
 
     fn timeout_ms(&self) -> i32 {
-        let mut next = [self.chain_at, self.thumb_at].into_iter().flatten().min();
+        let mut next =
+            [self.chain_at, self.thumb_at, self.stats.save_due()].into_iter().flatten().min();
         if let Mode::Scroll { scroll, .. } = &self.mode {
             for t in [scroll.next_tick(), scroll.auto_exit_at()].into_iter().flatten() {
                 next = Some(next.map_or(t, |n| n.min(t)));
@@ -258,6 +266,10 @@ impl App {
                 self.start_click(None, false, true);
             }
         }
+        if self.stats.save_due().is_some_and(|t| now >= t) {
+            self.stats.save();
+        }
+        self.sound.reap();
         if let Some(t) = self.thumb_at
             && now >= t
         {
@@ -404,7 +416,7 @@ impl App {
             Mode::Click { hints, .. } => match hints.key(key) {
                 Outcome::Nothing => {}
                 Outcome::Redraw => self.redraw(),
-                Outcome::Bump => {}
+                Outcome::Bump => self.bump(),
                 Outcome::Cancel => {
                     self.chain_at = None;
                     self.leave_mode();
@@ -629,6 +641,9 @@ impl App {
         let (x, y) = scroll.park_point();
         let _ = input::warp(&self.xc, x, y);
         input::hide_cursor(&self.xc);
+        if self.cfg.stats {
+            self.stats.record(stats::Event::Scroll, &focus.class);
+        }
         self.mode = Mode::Scroll { scroll, focus, pointer };
         self.redraw();
     }
@@ -829,7 +844,8 @@ impl App {
             }
         }
         match hints.key(key) {
-            Outcome::Nothing | Outcome::Bump | Outcome::Grid => {}
+            Outcome::Bump => self.bump(),
+            Outcome::Nothing | Outcome::Grid => {}
             Outcome::Redraw => self.redraw(),
             Outcome::Cancel => self.leave_mode(),
             Outcome::Click(i, kind) => {
@@ -975,6 +991,9 @@ impl App {
 
     /// Switches to a window, or brings it to the current workspace first.
     fn go_to(&mut self, w: &Win, bring: bool) {
+        if self.cfg.stats {
+            self.stats.record(stats::Event::Window, &w.class);
+        }
         if let (Some(i3), Some(con)) = (self.i3(), w.con_id) {
             let cmd = match (bring, i3.focused_workspace()) {
                 (true, Some(ws)) => {
@@ -995,6 +1014,13 @@ impl App {
         }
     }
 
+    /// A key that matched nothing.
+    fn bump(&mut self) {
+        if self.cfg.sounds {
+            self.sound.play(Sound::Bump);
+        }
+    }
+
     fn click_target(&mut self, i: usize, kind: ClickKind) {
         let Mode::Click { hints, chain, .. } = &self.mode else { return };
         let Some(t) = hints.targets.get(i).cloned() else { return };
@@ -1005,7 +1031,14 @@ impl App {
 
     /// Leaves the mode and clicks at (x, y).
     fn click_point(&mut self, x: i32, y: i32, kind: ClickKind, text_input: bool, chain: bool) {
+        let class = self.mode.focus().map(|f| f.class.clone()).unwrap_or_default();
         self.leave_mode();
+        if self.cfg.stats {
+            self.stats.record(stats::Event::Click, &class);
+        }
+        if self.cfg.sounds {
+            self.sound.play(Sound::Click);
+        }
         input::release_modifiers(&self.xc, &self.modifier_codes);
         let before = self.xc.pointer();
         if let Err(e) = input::click(&self.xc, x, y, kind) {
@@ -1087,7 +1120,10 @@ impl App {
                 if self.paused { "paused".into() } else { "running".into() }
             }
             Cmd::Status { json } => self.status(json),
-            Cmd::Stats => String::new(),
+            Cmd::Stats => {
+                self.stats.save();
+                self.stats.summary().trim_end().to_string()
+            }
             Cmd::Reload => {
                 self.last_written = None;
                 self.config_file_changed();

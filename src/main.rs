@@ -18,6 +18,8 @@ mod overview;
 mod scene;
 mod scroll;
 mod setup;
+mod sound;
+mod stats;
 mod ui;
 mod vision;
 mod watch;
