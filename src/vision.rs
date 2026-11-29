@@ -70,6 +70,10 @@ pub fn detect(img: &Gray, p: &Params) -> Vec<Rect> {
         // Long thin things are rules and borders.
         .filter(|b| b.w <= b.h * 40)
         .collect();
+    // Tall blobs whose edges are nearly all upright are the sides of
+    // buttons standing next to each other, not something to click: text and
+    // icons always have some flat strokes too.
+    out.retain(|b| !(b.h * 2 > b.w * 3 && mostly_upright(img, &edges, b)));
     out = merge_overlapping(out);
     // Pad a little, like a real button around its text.
     let pad = (2.0 * p.scale) as i32;
@@ -222,12 +226,66 @@ fn components(m: &[u8], w: usize, h: usize) -> Vec<Rect> {
             }
         }
         let r = Rect::new(x0 as i32, y0 as i32, (x1 - x0 + 1) as i32, (y1 - y0 + 1) as i32);
-        // A few stray pixels are noise, not something to click.
-        if count >= 8 {
+        // A few stray pixels are noise, not something to click. A tall blob
+        // that's empty down the middle is two upright strokes, like the
+        // edges of two buttons side by side, not a thing of its own.
+        if count >= 8 && !(r.h * 2 > r.w * 3 && hollow_middle(&label, id, w, x0, x1, y0, y1)) {
             out.push(r);
         }
     }
     out
+}
+
+/// Whether nearly every edge pixel inside `r` (of those left after long
+/// lines were cleared) is part of an upright line: brightness changing
+/// from left to right rather than top to bottom.
+fn mostly_upright(img: &Gray, edges: &[u8], r: &Rect) -> bool {
+    let (w, h) = (img.w as i32, img.h as i32);
+    let (mut across, mut down) = (0u32, 0u32);
+    for y in r.y.max(1)..r.bottom().min(h - 1) {
+        for x in r.x.max(1)..r.right().min(w - 1) {
+            let i = (y * w + x) as usize;
+            if edges[i] == 0 {
+                continue;
+            }
+            let px = &img.px;
+            let dx = (px[i + 1] as i32 - px[i - 1] as i32).abs();
+            let dy = (px[i + img.w] as i32 - px[i - img.w] as i32).abs();
+            if dx > dy {
+                across += 1;
+            } else {
+                down += 1;
+            }
+        }
+    }
+    across > 0 && down * 5 < across
+}
+
+/// Whether the middle third of a blob's columns holds less than a fifth
+/// of the pixels it could.
+fn hollow_middle(
+    label: &[u32],
+    id: u32,
+    w: usize,
+    x0: usize,
+    x1: usize,
+    y0: usize,
+    y1: usize,
+) -> bool {
+    let width = x1 - x0 + 1;
+    if width < 6 {
+        return false;
+    }
+    let (m0, m1) = (x0 + width / 3, x1 - width / 3);
+    let mut hits = 0;
+    for y in y0..=y1 {
+        for x in m0..=m1 {
+            if label[y * w + x] == id {
+                hits += 1;
+            }
+        }
+    }
+    hits * 5 < (m1 - m0 + 1) * (y1 - y0 + 1)
 }
 
 /// Joins boxes that overlap, so a button's border and its text become one.
@@ -318,6 +376,40 @@ mod tests {
         let found = detect(&img, &Params { scale: 1.0 });
         assert_eq!(found.len(), 2, "{found:?}");
         assert!(found.iter().all(|b| b.w < 100), "{found:?}");
+    }
+
+    #[test]
+    fn the_edges_of_neighbouring_buttons_are_not_a_target() {
+        // Two buttons' facing edges, a few pixels apart, joined at the ends.
+        let mut img = canvas(200, 100);
+        fill(&mut img, 80, 20, 2, 40, 120);
+        fill(&mut img, 92, 20, 2, 40, 120);
+        fill(&mut img, 80, 20, 14, 2, 120);
+        // And a real word next to them.
+        for i in 0..4 {
+            fill(&mut img, 120 + i * 9, 34, 6, 12, 20);
+        }
+        let found = detect(&img, &Params { scale: 1.0 });
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].x >= 110, "{found:?}");
+    }
+
+    #[test]
+    fn the_sides_of_buttons_next_to_each_other_are_not_a_target() {
+        // Two button edges with shading between them: upright lines only.
+        let mut img = canvas(200, 100);
+        fill(&mut img, 80, 20, 3, 40, 120);
+        fill(&mut img, 83, 20, 6, 40, 200);
+        fill(&mut img, 89, 20, 3, 40, 120);
+        let found = detect(&img, &Params { scale: 1.0 });
+        assert!(found.is_empty(), "{found:?}");
+        // A tall icon with flat strokes stays.
+        let mut img = canvas(200, 100);
+        for y in [20, 30, 40, 50] {
+            fill(&mut img, 80, y, 12, 4, 30);
+        }
+        fill(&mut img, 80, 20, 3, 34, 30);
+        assert_eq!(detect(&img, &Params { scale: 1.0 }).len(), 1);
     }
 
     #[test]
