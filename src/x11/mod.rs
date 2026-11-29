@@ -1,5 +1,6 @@
 //! Thin helpers over an x11rb connection shared by the overlay, tray and UI.
 
+pub mod hyper;
 pub mod input;
 pub mod keys;
 pub mod overlay;

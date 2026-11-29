@@ -826,6 +826,20 @@ impl Settings {
         );
         y += 30.0;
 
+        let (card, clicked) = Self::toggle_row(
+            ui,
+            y,
+            "k.hyper",
+            "Caps Lock as Hyper",
+            "Turns Caps Lock into a Hyper key, a modifier nothing else uses, so Hyper + any key is free for Homing (or for you).",
+            ctx.cfg.caps_lock_hyper,
+        );
+        if clicked {
+            ctx.cfg.caps_lock_hyper = !ctx.cfg.caps_lock_hyper;
+            ctx.changed = true;
+        }
+        y = card.bottom() + 22.0;
+
         widgets::caption(ui, X0 + 4.0, y, "Or bind the commands in your i3 config");
         y += 20.0;
         Self::code(

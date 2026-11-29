@@ -30,6 +30,7 @@ use crate::views::settings::{self, Page, Settings};
 use crate::views::{Ctx, StatsView, Status, UiCmd, menu};
 use crate::vision;
 use crate::watch::FileWatch;
+use crate::x11::hyper;
 use crate::x11::input::{self, ClickKind};
 use crate::x11::keys::{self, Grabs, Key, KeyMap};
 use crate::x11::overlay::Overlay;
@@ -142,6 +143,8 @@ pub struct App {
     /// What the settings window shows that's slow to work out (the Apps
     /// page), refreshed on request.
     view_status: Status,
+    /// When Caps Lock was last turned (back) into Hyper.
+    hyper_at: Option<Instant>,
     running: bool,
 }
 
@@ -215,8 +218,10 @@ impl App {
             settings: None,
             ui_cmds: Vec::new(),
             view_status: Status::default(),
+            hyper_at: None,
             running: true,
         };
+        app.apply_hyper();
         app.refresh_monitors()?;
         app.regrab();
         app.ensure_accessibility();
@@ -290,6 +295,9 @@ impl App {
             s.destroy(&self.xc);
         }
         self.tray.undock(&self.xc);
+        if let Err(e) = hyper::disable(&self.xc) {
+            eprintln!("homing: couldn't give Caps Lock back: {e}");
+        }
         self.grabs.release(&self.xc, &self.keymap);
         self.overlay.destroy(&self.xc);
         self.store.save();
@@ -357,6 +365,9 @@ impl App {
         match Config::parse(&text) {
             Ok(c) => {
                 self.cfg = c;
+                if self.cfg.caps_lock_hyper != hyper::active() {
+                    self.apply_hyper();
+                }
                 self.regrab();
                 eprintln!("homing: reloaded {}", Config::path().display());
             }
@@ -500,6 +511,16 @@ impl App {
                 }
             }
             Event::MappingNotify(_) => {
+                // Something (setxkbmap, a new keyboard) reset the layout and
+                // took Hyper away: put it back, but not in a loop.
+                if self.cfg.caps_lock_hyper
+                    && hyper::active()
+                    && !hyper::still_mapped(&self.xc)
+                    && self.hyper_at.is_none_or(|t| t.elapsed() > Duration::from_secs(2))
+                {
+                    hyper::forget();
+                    self.apply_hyper();
+                }
                 self.keymap = KeyMap::load(&self.xc)?;
                 self.modifier_codes = input::modifier_keycodes(&self.xc);
                 self.regrab();
@@ -1435,8 +1456,34 @@ impl App {
         Ok(())
     }
 
+    /// Makes Caps Lock Hyper or not, as the settings say.
+    fn apply_hyper(&mut self) {
+        let result = if self.cfg.caps_lock_hyper {
+            hyper::enable(&self.xc)
+        } else {
+            hyper::disable(&self.xc)
+        };
+        if let Err(e) = result {
+            notify::send("Caps Lock as Hyper", &e.to_string(), false);
+            if self.cfg.caps_lock_hyper {
+                self.cfg.caps_lock_hyper = false;
+            }
+        }
+        if self.cfg.caps_lock_hyper {
+            self.hyper_at = Some(Instant::now());
+        }
+        if let Ok(km) = KeyMap::load(&self.xc) {
+            self.keymap = km;
+        }
+        self.modifier_codes = input::modifier_keycodes(&self.xc);
+    }
+
     /// The settings window changed something: save it and apply it.
     fn config_changed(&mut self) {
+        if self.cfg.caps_lock_hyper != hyper::active() {
+            self.apply_hyper();
+            self.regrab();
+        }
         match self.cfg.save() {
             Ok(text) => self.last_written = Some(text),
             Err(e) => eprintln!("homing: couldn't save settings: {e}"),
