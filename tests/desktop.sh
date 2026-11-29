@@ -239,9 +239,17 @@ pids+=($!)
 wait_for "a terminal opens" 10 xdotool search --name '^Homing terminal$'
 i3c '[title="^Homing terminal$"] focus'
 sleep 0.8
-"$HOMING" click
-wait_for "click mode finds words in a terminal by looking at it" 10 \
-    bash -c '[ "$(timeout 5 "$HOMING" status --json | jq ".labels | length")" -gt 10 ]'
+# The terminal may not have drawn its text yet on a slow machine, so try
+# again (after Escape) until there's something to find.
+terminal_labels() {
+    "$HOMING" click
+    sleep 0.5
+    [ "$(status | jq '.labels | length')" -gt 10 ] && return 0
+    xdotool key Escape
+    sleep 0.3
+    return 1
+}
+wait_for "click mode finds words in a terminal by looking at it" 20 terminal_labels
 xdotool key Tab
 wait_for "Tab switches to the grid" 5 mode_is grid
 before=$(xdotool getmouselocation | cut -d' ' -f1-2)
