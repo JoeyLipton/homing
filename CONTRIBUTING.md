@@ -40,6 +40,8 @@ HOMING_FAKE_MONITORS="LEFT=700x700+0+0,RIGHT=700x700+700+0" homing daemon
 - `src/hints.rs`, `src/scroll.rs`, `src/overview.rs`: the modes.
 - `src/vision.rs`: finding buttons in a picture, for apps with no
   accessibility.
+- `src/ahead.rs`: reading the windows you're not in ahead of time, on a
+  thread of its own.
 - `src/scene.rs` and `src/x11/overlay.rs`: drawing labels on screen.
 - `src/app.rs`: the daemon's event loop.
 - `src/views/` and `src/ui/`: the tray menu and the settings window.

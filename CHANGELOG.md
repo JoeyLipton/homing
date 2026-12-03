@@ -13,6 +13,9 @@ The first release.
   right, middle or double click. `/` searches the text of buttons instead.
   Labels can keep clicking after each click (chains), stay the same for
   the same buttons (stable labels), and come in four styles.
+- Quick with several monitors: the windows you're not in are read while
+  you work, and read again once they stop changing, so the shortcut only
+  reads the one you're in.
 - **Terminals built on VTE** (Xfce Terminal, GNOME Terminal, Tilix): a
   label on every word on screen, from the text the terminal shares.
 - **Apps without accessibility** (other terminals, games): Homing looks

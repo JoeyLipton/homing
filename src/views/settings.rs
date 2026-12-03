@@ -464,7 +464,7 @@ impl Settings {
         y = card.bottom() + 10.0;
         y = self.screen_keys_card(ui, ctx, y);
 
-        let toggles: [(&str, &str, &str, bool); 4] = [
+        let toggles: [(&str, &str, &str, bool); 5] = [
             (
                 "c.chain",
                 "Keep clicking",
@@ -489,6 +489,12 @@ impl Settings {
                 "Put labels on the icons in your bar's tray too.",
                 ctx.cfg.click.tray_icons,
             ),
+            (
+                "c.ahead",
+                "Read windows ahead",
+                "Read the windows you're not in while you work, so labels show at once. A window is read again once it stops changing.",
+                ctx.cfg.click.read_ahead,
+            ),
         ];
         for (key, title, desc, on) in toggles {
             let (card, clicked) = Self::toggle_row(ui, y, key, title, desc, on);
@@ -497,7 +503,8 @@ impl Settings {
                     "c.chain" => ctx.cfg.click.chain = !on,
                     "c.stable" => ctx.cfg.labels.stable = !on,
                     "c.hide" => ctx.cfg.labels.hide_until_typed = !on,
-                    _ => ctx.cfg.click.tray_icons = !on,
+                    "c.tray" => ctx.cfg.click.tray_icons = !on,
+                    _ => ctx.cfg.click.read_ahead = !on,
                 }
                 ctx.changed = true;
             }

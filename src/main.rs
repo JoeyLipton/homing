@@ -5,6 +5,7 @@
 //! socket; see `homing help`.
 
 mod a11y;
+mod ahead;
 mod app;
 mod cmd;
 mod config;

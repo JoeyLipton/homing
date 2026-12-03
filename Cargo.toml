@@ -12,7 +12,7 @@ categories = ["command-line-utilities", "accessibility"]
 exclude = ["docs/", ".github/", "packaging/", "scripts/"]
 
 [dependencies]
-x11rb = { version = "0.14", default-features = false, features = ["randr", "render", "shape", "xfixes", "xtest", "xinput", "xkb"] }
+x11rb = { version = "0.14", default-features = false, features = ["damage", "randr", "render", "shape", "xfixes", "xtest", "xinput", "xkb"] }
 tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd"] }
 fontdue = "0.9"
 serde = { version = "1", features = ["derive"] }

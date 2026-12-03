@@ -81,6 +81,8 @@ mode_is() { [ "$(status | jq -r .mode)" = "$1" ]; }
 # The label Homing gave the target called $1.
 label_for() { status | jq -r --arg n "$1" '.labels[] | select(.name == $n) | .label' | head -1; }
 has_label_for() { [ -n "$(label_for "$1")" ]; }
+# Whether window $1 (an X id) has been read ahead of time.
+read_ahead() { status | jq -e --argjson w "$1" '.read_ahead | index($w)' >/dev/null; }
 labels_use_only() { status | jq -e --arg c "$1" '[.labels[].label | test("^[" + $c + "]+$")] | all' >/dev/null; }
 overlay_is() {
     local w
@@ -239,6 +241,8 @@ wait_for "labels use the keys from the edited config" 5 labels_use_only qwer
 xdotool key Escape
 wait_for "back to idle" 5 mode_is idle
 kill "$pid" 2>/dev/null || true
+i3c '[title="^Homing test$"] kill'
+wait_for "the third dialog closes" 5 bash -c '! xdotool search --name "^Homing test$"'
 rm -f "$XDG_CONFIG_HOME/homing/homing.toml"
 
 # ---- a terminal: image detection, the grid, scroll mode -----------------
@@ -284,9 +288,11 @@ wait_for "Escape leaves scroll mode" 5 mode_is idle
 # buttons get labels too, and typing one clicks it.
 pid=$(dialog)
 pids+=("$pid")
-wait_for "a dialog opens over the terminal" 10 xdotool search --name '^Homing test$'
+wait_for "a dialog opens over the terminal" 10 xdotool search --onlyvisible --name '^Homing test$'
+xid=$(xdotool search --onlyvisible --name '^Homing test$' | head -1)
 focus_title "Homing terminal"
-sleep 0.5
+# The window you're not in is read while you work, not at the key press.
+wait_for "the dialog is read ahead of time" 10 read_ahead "$xid"
 "$HOMING" click
 wait_for "click mode labels the dialog that doesn't have focus" 10 has_label_for Banana
 xdotool type --delay 80 "$(label_for Banana)"

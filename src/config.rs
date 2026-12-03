@@ -185,6 +185,9 @@ pub struct Click {
     pub image_detection: ImageDetection,
     /// Also label the i3bar tray icons.
     pub tray_icons: bool,
+    /// Read the windows you're not in while you work, so labels show at
+    /// once.
+    pub read_ahead: bool,
 }
 
 impl Default for Click {
@@ -194,6 +197,7 @@ impl Default for Click {
             pointer_after: PointerAfter::Stay,
             image_detection: ImageDetection::Auto,
             tray_icons: true,
+            read_ahead: true,
         }
     }
 }

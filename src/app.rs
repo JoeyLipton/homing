@@ -11,9 +11,10 @@ use x11rb::protocol::Event;
 use x11rb::protocol::randr::{self, ConnectionExt as _};
 use x11rb::protocol::xproto::*;
 
-use crate::a11y::{self, A11y, Rect};
+use crate::a11y::{self, Rect};
+use crate::ahead::{self, Ahead, Reader};
 use crate::cmd::{self, Cmd};
-use crate::config::{Action, Config, ImageDetection, PointerAfter};
+use crate::config::{Action, Config, PointerAfter};
 use crate::hints::{self, Hints, Outcome, Setup, Target};
 use crate::i3;
 use crate::ipc;
@@ -29,7 +30,6 @@ use crate::stats::{self, Stats};
 use crate::ui::{self, Fonts, Painter};
 use crate::views::settings::{self, Page, Settings};
 use crate::views::{Ctx, StatsView, Status, UiCmd, menu};
-use crate::vision;
 use crate::watch::FileWatch;
 use crate::x11::hyper;
 use crate::x11::input::{self, ClickKind};
@@ -47,11 +47,11 @@ extern "C" fn on_signal(_: libc::c_int) {
 
 /// The focused window when a mode started.
 #[derive(Debug, Clone)]
-struct Focus {
-    win: Option<Window>,
-    class: String,
+pub(crate) struct Focus {
+    pub(crate) win: Option<Window>,
+    pub(crate) class: String,
     /// The window's content area, or the monitor when nothing is focused.
-    rect: Rect,
+    pub(crate) rect: Rect,
 }
 
 enum Mode {
@@ -119,7 +119,11 @@ pub struct App {
     /// What we last wrote to (or read from) the config file, so our own
     /// saves don't count as edits.
     last_written: Option<String>,
-    a11y: Option<A11y>,
+    reader: Reader,
+    /// Reads the windows you're not in ahead of time.
+    ahead: Option<Ahead>,
+    /// The helper has been told to wait while a mode is on screen.
+    held: bool,
     mode: Mode,
     paused: bool,
     store: labels::Store,
@@ -209,7 +213,9 @@ impl App {
             ipc,
             watch,
             last_written,
-            a11y: None,
+            reader: Reader::default(),
+            ahead: None,
+            held: false,
             mode: Mode::Idle,
             paused: false,
             store: labels::Store::load(),
@@ -261,6 +267,7 @@ impl App {
             loop {
                 self.tick();
                 self.process_ui();
+                self.hold_ahead();
                 self.xc.conn.flush()?;
                 if !self.drain()? {
                     break;
@@ -303,6 +310,7 @@ impl App {
     }
 
     fn shutdown(&mut self) {
+        self.ahead = None;
         self.leave_mode();
         self.close_menu();
         if let Some((s, _)) = self.settings.take() {
@@ -388,6 +396,7 @@ impl App {
                     self.apply_hyper();
                 }
                 self.regrab();
+                self.update_ahead();
                 eprintln!("homing: reloaded {}", Config::path().display());
             }
             Err(e) => eprintln!("homing: ignoring the edit to {}: {e}", Config::path().display()),
@@ -419,6 +428,7 @@ impl App {
     fn refresh_monitors(&mut self) -> Res<()> {
         self.monitors = self.xc.monitors();
         let compositor = self.xc.compositor_running();
+        self.update_ahead();
         self.overlay.configure(&self.xc, &self.monitors, compositor)
     }
 
@@ -780,59 +790,10 @@ impl App {
         }
     }
 
-    fn a11y(&mut self) -> Option<&mut A11y> {
-        if self.a11y.is_none() {
-            match a11y::bus_address(self.xc.at_spi_bus()).and_then(|a| A11y::connect(&a)) {
-                Ok(a) => self.a11y = Some(a),
-                Err(e) => {
-                    eprintln!("homing: can't reach the accessibility bus: {e}");
-                    return None;
-                }
-            }
-        }
-        self.a11y.as_mut()
-    }
-
     /// What the focused window's app reports: clickable and scrollable
     /// things.
     fn a11y_found(&mut self, focus: &Focus) -> Option<a11y::Found> {
-        let win = focus.win?;
-        let info = a11y::WindowInfo {
-            pid: self.xc.pid(win),
-            title: self.xc.title(win),
-            rect: focus.rect,
-            focused: self.xc.active_window() == Some(win),
-        };
-        for attempt in 0..2 {
-            let a = self.a11y()?;
-            let result = a.find_frame(&info).and_then(|f| match f {
-                Some(f) => a.collect(&f, &info).map(Some),
-                None => Ok(None),
-            });
-            match result {
-                Ok(found) => {
-                    if let Some(f) = &found
-                        && std::env::var_os("HOMING_DEBUG").is_some()
-                    {
-                        eprintln!(
-                            "homing: {} clickable, {} scrollable via {} in {:?}",
-                            f.elements.len(),
-                            f.scrollables.len(),
-                            f.method.name(),
-                            f.took
-                        );
-                    }
-                    return found;
-                }
-                // The bus went away (at-spi restarted): reconnect once.
-                Err(crate::dbus::Error::Io(_)) if attempt == 0 => self.a11y = None,
-                Err(e) => {
-                    eprintln!("homing: couldn't read the window's buttons: {e}");
-                    return None;
-                }
-            }
-        }
-        None
+        self.reader.found(&self.xc, focus)
     }
 
     /// Asks the focused window's app for its buttons ahead of time: browsers
@@ -846,38 +807,44 @@ impl App {
         if focus.class.is_empty() || self.cfg.ignores(&focus.class) {
             return;
         }
-        let Some(win) = focus.win else { return };
-        let info = a11y::WindowInfo {
-            pid: self.xc.pid(win),
-            title: self.xc.title(win),
-            rect: focus.rect,
-            focused: true,
-        };
-        if let Some(a) = self.a11y()
-            && let Ok(Some(frame)) = a.find_frame(&info)
-        {
-            a.warm_up(&frame, &info);
+        self.reader.warm_up(&self.xc, &focus);
+    }
+
+    /// What reading a window depends on, for the helper that reads them
+    /// ahead of time.
+    fn ahead_opts(&self) -> ahead::Opts {
+        ahead::Opts {
+            detection: self.cfg.click.image_detection,
+            scale: self.scale,
+            screens: self.monitors.iter().map(Monitor::rect).collect(),
+            ignored: self.cfg.ignored_apps.clone(),
         }
     }
 
-    /// Clickable things in a window, from the app itself. None when the
-    /// window's app isn't on the accessibility bus at all.
-    fn a11y_targets(&mut self, focus: &Focus) -> Option<Vec<Target>> {
-        let found = self.a11y_found(focus)?;
-        Some(
-            found
-                .elements
-                .into_iter()
-                .map(|e| Target {
-                    rect: e.rect,
-                    name: e.name,
-                    role: e.role,
-                    window: focus.rect,
-                    app: focus.class.clone(),
-                    ..Default::default()
-                })
-                .collect(),
-        )
+    /// Keeps the helper from reading windows while a mode is on screen.
+    fn hold_ahead(&mut self) {
+        let busy = !matches!(self.mode, Mode::Idle);
+        if busy != self.held {
+            self.held = busy;
+            if let Some(a) = &self.ahead {
+                a.hold(busy);
+            }
+        }
+    }
+
+    /// Starts or stops reading windows ahead of time, or tells the helper
+    /// what changed.
+    fn update_ahead(&mut self) {
+        match (&self.ahead, self.cfg.click.read_ahead) {
+            (None, true) => {
+                let a = Ahead::start(self.ahead_opts());
+                a.hold(self.held);
+                self.ahead = Some(a);
+            }
+            (Some(a), true) => a.set(self.ahead_opts()),
+            (Some(_), false) => self.ahead = None,
+            (None, false) => {}
+        }
     }
 
     /// The windows click mode labels, from the bottom of the stack to the
@@ -1030,26 +997,43 @@ impl App {
                 eprintln!("homing: window {} at {:?} in {:?}", v.class, v.rect, frame);
             }
         }
+        // The window you're in is read now; the others were read ahead
+        // of time, unless they're new or have changed size since.
+        let start = Instant::now();
+        let earlier: Vec<Option<Vec<Target>>> = views
+            .iter()
+            .map(|(v, _)| match (&self.ahead, v.win) {
+                (Some(a), Some(w)) if v.win != focus.win => a.targets(w, v.rect),
+                _ => None,
+            })
+            .collect();
+        let now: Vec<&Focus> =
+            views.iter().zip(&earlier).filter(|(_, e)| e.is_none()).map(|((v, _), _)| v).collect();
+        let opts = self.ahead_opts();
+        let mut readings = self.reader.read(&self.xc, &now, &opts).into_iter();
+        if std::env::var_os("HOMING_DEBUG").is_some() {
+            eprintln!(
+                "homing: {} windows read ahead, {} read now in {:?}",
+                views.len() - now.len(),
+                now.len(),
+                start.elapsed()
+            );
+        }
         let mut targets: Vec<Target> = Vec::new();
-        let mut look: Vec<&Focus> = Vec::new();
-        for (v, _) in &views {
-            let shared = self.a11y_targets(v);
-            if shared.is_none() && v.win == focus.win {
+        for ((v, _), earlier) in views.iter().zip(earlier) {
+            if let Some(t) = earlier {
+                targets.extend(t);
+                continue;
+            }
+            let Some(r) = readings.next() else { continue };
+            if !r.shared && v.win == focus.win {
                 self.suggest_restart(&focus);
             }
-            let found = shared.unwrap_or_default();
-            let wanted = match self.cfg.click.image_detection {
-                ImageDetection::Always => true,
-                ImageDetection::Auto => found.is_empty(),
-                ImageDetection::Never => false,
-            };
-            if wanted {
-                look.push(v);
+            if let (Some(a), Some(w)) = (&self.ahead, v.win) {
+                a.keep(w, r.clone(), start);
             }
-            targets.extend(found);
+            targets.extend(r.targets);
         }
-        let seen = self.image_targets(&look, &targets);
-        targets.extend(seen);
         // Leave out what's hidden under a window higher up the stack.
         targets.retain(|t| {
             let (x, y) = t.click_point();
@@ -1094,75 +1078,6 @@ impl App {
     /// over a bar at the bottom rather than over the window.
     fn hint_area(&self, rect: Rect) -> Rect {
         x11::monitor_at(&self.monitors, rect.cx(), rect.cy()).map(Monitor::rect).unwrap_or(rect)
-    }
-
-    /// Things that look clickable in pictures of `windows`, minus what
-    /// the apps already told us about. The pictures are taken one after
-    /// another and looked at side by side.
-    fn image_targets(&mut self, windows: &[&Focus], known: &[Target]) -> Vec<Target> {
-        // The window's own picture, so nothing behind or on top of it gets
-        // in; the screen if that doesn't work.
-        let shots: Vec<(&Focus, Vec<u8>, usize, usize)> = windows
-            .iter()
-            .filter_map(|v| {
-                let own = v
-                    .win
-                    .and_then(|w| self.xc.capture_window(w))
-                    .filter(|(_, w, h)| (*w as i32, *h as i32) == (v.rect.w, v.rect.h));
-                own.or_else(|| self.xc.capture(v.rect)).map(|(data, w, h)| (*v, data, w, h))
-            })
-            .collect();
-        let start = Instant::now();
-        let params = vision::Params { scale: self.scale };
-        let lsb = self.xc.image_lsb_first;
-        let found: Vec<Vec<Rect>> = std::thread::scope(|scope| {
-            let jobs: Vec<_> = shots
-                .iter()
-                .map(|(_, data, w, h)| {
-                    let params = &params;
-                    scope.spawn(move || {
-                        vision::detect(&vision::Gray::from_bgrx(*w, *h, data, lsb), params)
-                    })
-                })
-                .collect();
-            jobs.into_iter().map(|j| j.join().unwrap_or_default()).collect()
-        });
-        let debug = std::env::var_os("HOMING_DEBUG").is_some();
-        if debug {
-            let n: usize = found.iter().map(Vec::len).sum();
-            eprintln!(
-                "homing: {n} things found in {} pictures in {:?}",
-                shots.len(),
-                start.elapsed()
-            );
-        }
-        let mut out = Vec::new();
-        for ((v, ..), boxes) in shots.iter().zip(found) {
-            for b in boxes {
-                let b = b.offset(v.rect.x, v.rect.y);
-                if debug {
-                    eprintln!("homing:   {},{} {}x{}", b.x, b.y, b.w, b.h);
-                }
-                // Off every screen (a window hanging over the edge).
-                if !self.monitors.iter().any(|m| m.rect().contains_point(b.cx(), b.cy())) {
-                    continue;
-                }
-                let known_here = known.iter().any(|t| {
-                    t.rect
-                        .intersect(&b)
-                        .is_some_and(|i| i.area() * 2 >= b.area().min(t.rect.area()))
-                });
-                if !known_here {
-                    out.push(Target {
-                        rect: b,
-                        window: v.rect,
-                        app: v.class.clone(),
-                        ..Default::default()
-                    });
-                }
-            }
-        }
-        out
     }
 
     fn tray_targets(&self) -> Vec<Target> {
@@ -1607,16 +1522,8 @@ impl App {
     fn refresh_view_status(&mut self, apps: bool) {
         self.view_status.accessibility = a11y::status().ok().map(|s| s.enabled);
         self.view_status.chromium_pending = setup::pending();
-        if apps {
-            let xc = &self.xc;
-            if self.a11y.is_none()
-                && let Ok(a) = a11y::bus_address(xc.at_spi_bus()).and_then(|a| A11y::connect(&a))
-            {
-                self.a11y = Some(a);
-            }
-            if let Some(bus) = &mut self.a11y {
-                self.view_status.apps = setup::report(&self.xc, bus);
-            }
+        if apps && let Some(bus) = self.reader.a11y(&self.xc) {
+            self.view_status.apps = setup::report(&self.xc, bus);
         }
     }
 
@@ -1737,6 +1644,7 @@ impl App {
         if self.cfg.tray_icon != self.tray.win.is_some() {
             self.dock_tray();
         }
+        self.update_ahead();
         if let Some((s, _)) = &mut self.settings {
             s.dirty = true;
         }
@@ -1972,6 +1880,7 @@ impl App {
             "mode": self.mode.name(),
             "compositor": self.overlay.compositor,
             "tray": self.tray.docked(),
+            "read_ahead": self.ahead.as_ref().map(Ahead::windows),
             "accessibility": a11y::status().ok().map(|s| s.enabled),
             "shortcuts_in_use": self.grabs.failed.iter().map(|a| a.label()).collect::<Vec<_>>(),
             "labels": labels,

@@ -225,6 +225,7 @@ chain = false               # keep clicking until Escape
 pointer_after = "stay"      # stay, return or hide
 image_detection = "auto"    # auto, always or never
 tray_icons = true
+read_ahead = true           # read the windows you're not in while you work
 
 [scroll]
 speed = 5
@@ -293,7 +294,11 @@ Then it fetches every button's position in one more batch.
 With i3, click mode asks i3 which windows are on screen (the front tab
 of a tabbed container, every window of a split, floating windows on top)
 and asks each of them, leaving out buttons hidden under a window higher
-up. Monitors are told apart by the name they report about themselves
+up. To keep the shortcut quick with a few monitors, the windows you're
+not in are read while you work, and only the one you're in is read when
+you press it. The X server says when a window changes, and it's read
+again once it has been still for a moment. A window that never stops
+(a video, a scrolling log) keeps its last reading. Monitors are told apart by the name they report about themselves
 (their EDID), so a monitor's keys follow it from port to port.
 
 Labels are drawn on a see-through, click-through window over each
